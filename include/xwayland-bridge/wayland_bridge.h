@@ -469,6 +469,7 @@ private:
     std::vector<std::vector<wl_resource*>>          per_output_xdg_resources_; // zxdg_output_v1 resources per output
     std::vector<shared::DisplayOutputInfo>          output_infos_;             // current layout
 
+    void holdIdle(bool hold) noexcept;
     std::unique_ptr<xserver::IpcSocket> xserver_client_;
     bool ipc_connected_{false};
     uint32_t next_surface_id_{100};

@@ -3350,14 +3350,29 @@ void WaylandBridge::idleInhibitManagerCreateInhibitor(wl_client* client,
             auto* br = static_cast<WaylandBridge*>(wl_resource_get_user_data(res));
             if (br && br->idle_inhibitor_count_ > 0) {
                 --br->idle_inhibitor_count_;
-                if (br->idle_inhibitor_count_ == 0)
+                if (br->idle_inhibitor_count_ == 0) {
                     std::cout << "[xwayland-bridge] Idle inhibition lifted.\n";
+                    br->holdIdle(false);
+                }
             }
         });
 
     ++self->idle_inhibitor_count_;
-    if (self->idle_inhibitor_count_ == 1)
+    if (self->idle_inhibitor_count_ == 1) {
         std::cout << "[xwayland-bridge] Idle inhibited by client.\n";
+        self->holdIdle(true);
+    }
+}
+
+// Passed on to the compositor, for all the bridge's clients together (Chromium playing
+// a video): it was only counted here, and the screen locked over the film.
+void WaylandBridge::holdIdle(bool hold) noexcept {
+    if (!xserver_client_) return;
+    shared::XBusMessage m{};
+    m.magic_ = shared::XBUS_MAGIC;
+    std::strncpy(m.service_name_, "com.freebsdx.Idle", sizeof(m.service_name_) - 1);
+    m.opcode_ = static_cast<uint32_t>(hold ? shared::IdleOpcode::Hold : shared::IdleOpcode::Release);
+    (void)xserver_client_->sendMessage({reinterpret_cast<const uint8_t*>(&m), sizeof(m)});
 }
 
 void WaylandBridge::idleInhibitorDestroy(wl_client* /*client*/,
