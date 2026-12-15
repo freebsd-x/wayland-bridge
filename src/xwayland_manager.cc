@@ -10,6 +10,7 @@
 #include <csignal>
 #include <thread>
 #include <atomic>
+#include <functional>
 #include <string>
 #include <iostream>
 
