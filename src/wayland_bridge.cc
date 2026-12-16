@@ -33,6 +33,8 @@
 #include <sys/stat.h>
 #include <iostream>
 #include <algorithm>
+#include <cmath>
+#include <utility>
 #include <cstdlib>
 #include <cstring>
 #include <unistd.h>
@@ -90,7 +92,7 @@ static const struct wl_surface_interface surface_implementation = {
     .set_input_region     = [](wl_client*, wl_resource*, wl_resource*) {},
     .commit               = WaylandBridge::surfaceCommit,
     .set_buffer_transform = [](wl_client*, wl_resource*, int32_t) {},
-    .set_buffer_scale     = [](wl_client*, wl_resource*, int32_t) {},
+    .set_buffer_scale     = WaylandBridge::surfaceSetBufferScale,
     .damage_buffer        = [](wl_client*, wl_resource*, int32_t, int32_t, int32_t, int32_t) {},
     .offset               = [](wl_client*, wl_resource*, int32_t, int32_t) {},
 };
@@ -642,6 +644,7 @@ std::expected<void, BridgeError> WaylandBridge::init() noexcept {
     default_out.height_     = screen_height_;
     default_out.refresh_hz_ = 60;
     default_out.x_offset_   = 0.0f;
+    default_out.scale_      = 1.0f;
     std::strncpy(default_out.name_, "Output-0", sizeof(default_out.name_) - 1);
     setOutputLayout({default_out});
     if (output_globals_.empty()) return std::unexpected(BridgeError::DISPLAY_CREATION_ERROR);
@@ -665,6 +668,12 @@ std::expected<void, BridgeError> WaylandBridge::setupIpc() noexcept {
     if (xserver_client_->connect()) {
         ipc_connected_ = true;
         std::cout << "[xwayland-bridge] Connected to FreeBSD-X compositor.\n";
+        // Its screens and their scale: until it answers, one of 1920×1080 at 100%.
+        shared::XBusMessage ask{};
+        ask.magic_ = shared::XBUS_MAGIC;
+        std::strncpy(ask.service_name_, "com.freebsdx.Display", sizeof(ask.service_name_) - 1);
+        ask.opcode_ = static_cast<uint32_t>(shared::DisplayOpcode::QueryOutputs);
+        (void)xserver_client_->sendMessage({reinterpret_cast<const uint8_t*>(&ask), sizeof(ask)});
     } else {
         std::cerr << "[xwayland-bridge] Warning: compositor unavailable — offline mode.\n";
     }
@@ -687,13 +696,13 @@ void WaylandBridge::handleIpcMessage(const std::vector<uint8_t>& data, int fd) n
         const auto* xmsg = reinterpret_cast<const shared::XBusMessage*>(data.data());
 
         if (std::strcmp(xmsg->service_name_, "com.freebsdx.Display") == 0 &&
-            xmsg->opcode_ == static_cast<uint32_t>(shared::DisplayOpcode::OutputChanged)) {
+            (xmsg->opcode_ == static_cast<uint32_t>(shared::DisplayOpcode::OutputChanged) ||
+             xmsg->opcode_ == static_cast<uint32_t>(shared::DisplayOpcode::QueryOutputs))) {
             // Payload carries the full DisplayOutputList — sync globals to the new layout.
             shared::DisplayOutputList list{};
             std::memcpy(&list, xmsg->payload_, sizeof(list));
-            std::vector<shared::DisplayOutputInfo> infos(
-                list.outputs_, list.outputs_ + list.count_);
-            setOutputLayout(infos);
+            const size_t count = std::min<size_t>(list.count_, std::size(list.outputs_));
+            if (count > 0) setOutputLayout({list.outputs_, list.outputs_ + count});
         } else if (std::strcmp(xmsg->service_name_, "com.freebsdx.Screencopy") == 0) {
             // Response to a CaptureOutput request — fd is the shm with pixel data.
             if (!pending_screencopy_.has_value()) { if (fd >= 0) ::close(fd); return; }
@@ -849,7 +858,7 @@ void WaylandBridge::createSurface(wl_client* client, wl_resource* resource,
     wl_resource* surface_resource = wl_resource_create(
         client, &wl_surface_interface, wl_resource_get_version(resource), id);
 
-    auto* state = new SurfaceState{ .id = self->next_surface_id_++, .bridge = self };
+    auto* state = new SurfaceState{ .id = self->next_surface_id_++, .surface = surface_resource, .bridge = self };
 
     // Destructor: remove from map + free state
     wl_resource_set_implementation(surface_resource, &surface_implementation, state,
@@ -1226,6 +1235,14 @@ void WaylandBridge::surfaceGone(SurfaceState* state) noexcept {
         {reinterpret_cast<const uint8_t*>(&closed), sizeof(closed)});
 }
 
+// The size a surface is shown at: what its viewport says, or its buffer's over its scale.
+static std::pair<uint32_t, uint32_t> shownSize(const SurfaceState& s, const BufferState& buf) noexcept {
+    const auto side = [&](int32_t viewport, int32_t pixels) {
+        return static_cast<uint32_t>(viewport > 0 ? viewport : std::max(1, pixels / std::max(1, s.buffer_scale)));
+    };
+    return {side(s.viewport_dst_w, buf.width), side(s.viewport_dst_h, buf.height)};
+}
+
 // The compositor has no use for a client's pool: the client may shrink or rewrite
 // it at any time. So each frame goes as a private copy in a memory file sealed
 // against shrinking, in the byte order the compositor uploads (RGBA). The client
@@ -1253,25 +1270,30 @@ void WaylandBridge::sendShmFrame(SurfaceState* state, BufferState* buf, float su
         const bool opaque = buf->format == WL_SHM_FORMAT_XRGB8888;
         auto* to = static_cast<uint8_t*>(dst);
         for (int64_t y = 0; y < h; ++y) {
+            // Memory order B, G, R, A to R, G, B, A, a whole pixel at a time (the compiler
+            // does several at once: at 200% there are four times as many).
             const uint8_t* from = static_cast<const uint8_t*>(src) + offset + y * stride;
-            for (int64_t x = 0; x < w; ++x, from += 4, to += 4) {     // memory order B, G, R, A
-                to[0] = from[2];
-                to[1] = from[1];
-                to[2] = from[0];
-                to[3] = opaque ? 0xFF : from[3];
+            const uint32_t alpha = opaque ? 0xFF000000u : 0u;
+            for (int64_t x = 0; x < w; ++x) {
+                uint32_t p;
+                std::memcpy(&p, from + x * 4, 4);
+                p = (p & 0xFF00FF00u) | ((p >> 16) & 0xFFu) | ((p & 0xFFu) << 16) | alpha;
+                std::memcpy(to + x * 4, &p, 4);
             }
+            to += w * 4;
         }
         if (fcntl(out, F_ADD_SEALS, F_SEAL_SHRINK) == 0) {
+            const auto [shown_w, shown_h] = shownSize(*state, *buf);
             shared::RenderMessage msg{
                 .surface_id_    = state->id,
                 .status_        = shared::RenderMessageStatus::ShmFrame,
                 .width_         = static_cast<uint32_t>(w),
                 .height_        = static_cast<uint32_t>(h),
-                .stride_        = 0,
+                .stride_        = shared::kSized,
                 .damage_x_      = sub_x,
                 .damage_y_      = sub_y,
-                .damage_width_  = static_cast<float>(w),
-                .damage_height_ = static_cast<float>(h),
+                .damage_width_  = static_cast<float>(shown_w),
+                .damage_height_ = static_cast<float>(shown_h),
                 .geom_x_        = state->geom_x,
                 .geom_y_        = state->geom_y,
                 .geom_w_        = state->geom_w,
@@ -1286,6 +1308,29 @@ void WaylandBridge::sendShmFrame(SurfaceState* state, BufferState* buf, float su
     close(out);
 }
 
+void WaylandBridge::surfaceSetBufferScale(wl_client* /*client*/, wl_resource* resource, int32_t scale) noexcept {
+    if (scale < 1) {
+        wl_resource_post_error(resource, WL_SURFACE_ERROR_INVALID_SCALE, "a buffer's scale is at least 1");
+        return;
+    }
+    if (auto* state = static_cast<SurfaceState*>(wl_resource_get_user_data(resource))) state->buffer_scale = scale;
+}
+
+uint32_t WaylandBridge::preferredScale() const noexcept {
+    const float scale = output_infos_.empty() ? 1.0f : output_infos_[0].scale_;
+    return static_cast<uint32_t>(std::lround(std::clamp(scale, 0.5f, 4.0f) * 120.0f));
+}
+
+int32_t WaylandBridge::pixels(size_t output_idx, int32_t logical) const noexcept {
+    const float scale = output_idx < output_infos_.size() ? output_infos_[output_idx].scale_ : 1.0f;
+    return static_cast<int32_t>(std::lround(static_cast<double>(logical) * (scale > 0.0f ? scale : 1.0f)));
+}
+
+int32_t WaylandBridge::wholeScale(size_t output_idx) const noexcept {
+    const float scale = output_idx < output_infos_.size() ? output_infos_[output_idx].scale_ : 1.0f;
+    return static_cast<int32_t>(std::ceil(std::clamp(scale, 1.0f, 4.0f) - 0.01f));
+}
+
 // Core commit logic: send pending buffer to xserver, release back to client.
 // sub_x/sub_y are the committed subsurface offset (piggybacked on damage_x_/y_).
 void WaylandBridge::applyCommit(SurfaceState* state, float sub_x, float sub_y) noexcept {
@@ -1294,12 +1339,13 @@ void WaylandBridge::applyCommit(SurfaceState* state, float sub_x, float sub_y) n
     WaylandBridge* br  = state->bridge;
 
     if (br->ipc_connected_) {
-        uint32_t effective_w = (state->viewport_dst_w > 0)
-                               ? static_cast<uint32_t>(state->viewport_dst_w)
-                               : static_cast<uint32_t>(buf->width);
-        uint32_t effective_h = (state->viewport_dst_h > 0)
-                               ? static_cast<uint32_t>(state->viewport_dst_h)
-                               : static_cast<uint32_t>(buf->height);
+        const auto [effective_w, effective_h] = shownSize(*state, *buf);
+        if (!state->entered && !br->per_output_resources_.empty()) {
+            state->entered = true;
+            for (wl_resource* out : br->per_output_resources_[0])
+                if (wl_resource_get_client(out) == wl_resource_get_client(state->surface))
+                    wl_surface_send_enter(state->surface, out);
+        }
 
         if (buf->solid_color) {
             // Solid-color buffer: send SolidColor IPC — stride_ = ARGB, no fd
@@ -1322,9 +1368,9 @@ void WaylandBridge::applyCommit(SurfaceState* state, float sub_x, float sub_y) n
             shared::RenderMessage msg{
                 .surface_id_    = state->id,
                 .status_        = shared::RenderMessageStatus::FrameReady,
-                .width_         = effective_w,
-                .height_        = effective_h,
-                .stride_        = 0,
+                .width_         = static_cast<uint32_t>(buf->width),
+                .height_        = static_cast<uint32_t>(buf->height),
+                .stride_        = shared::kSized,
                 // Subsurfaces: damage_x_/y_ carry the committed position offset.
                 // Normal surfaces: 0,0 (xserver uses full-surface damage).
                 .damage_x_      = sub_x,
@@ -1531,7 +1577,8 @@ void WaylandBridge::xdgSurfaceGetToplevel(wl_client* client, wl_resource* resour
             .status_     = shared::RenderMessageStatus::SurfaceCreated,
             .width_      = 0,
             .height_     = 0,
-            .stride_     = 0
+            .stride_     = 0,
+            .geom_x_     = static_cast<int32_t>(shared::kScales),   // told when the scale changes
         };
         (void)state->bridge->xserver_client_->sendMessage(
             {reinterpret_cast<const uint8_t*>(&msg), sizeof(msg)});
@@ -2073,11 +2120,11 @@ void WaylandBridge::bindOutput(wl_client* client, void* data,
 
     wl_output_send_mode(resource,
         WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
-        w, h,
+        self->pixels(idx, w), self->pixels(idx, h),
         static_cast<int32_t>(refresh_hz * 1000));
 
     if (version >= 2) {
-        wl_output_send_scale(resource, 1);
+        wl_output_send_scale(resource, self->wholeScale(idx));
         wl_output_send_done(resource);
     }
 
@@ -2125,9 +2172,11 @@ void WaylandBridge::setOutputLayout(const std::vector<shared::DisplayOutputInfo>
                 WL_OUTPUT_TRANSFORM_NORMAL);
             wl_output_send_mode(res,
                 WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
-                w, h, static_cast<int32_t>(mhz));
-            if (wl_resource_get_version(res) >= 2)
+                pixels(i, w), pixels(i, h), static_cast<int32_t>(mhz));
+            if (wl_resource_get_version(res) >= 2) {
+                wl_output_send_scale(res, wholeScale(i));
                 wl_output_send_done(res);
+            }
         }
 
         // Also update any zxdg_output_v1 resources for this output
@@ -2156,13 +2205,13 @@ void WaylandBridge::setOutputLayout(const std::vector<shared::DisplayOutputInfo>
 
     wl_display_flush_clients(display_.get());
 
-    // Notify all fractional-scale subscribers. Scale is always 1.0x (120/120) for now;
-    // per-output HiDPI scaling can update this value when DPI metadata is available.
+    // Windows are drawn at the first output's scale: tell those who draw at any.
     for (auto& [sid, sres] : surface_resources_) {
         auto* ss = static_cast<SurfaceState*>(wl_resource_get_user_data(sres));
         if (ss && ss->fractional_scale_res)
-            wp_fractional_scale_v1_send_preferred_scale(ss->fractional_scale_res, 120);
+            wp_fractional_scale_v1_send_preferred_scale(ss->fractional_scale_res, preferredScale());
     }
+    wl_display_flush_clients(display_.get());
 
     std::cout << "[xwayland-bridge] setOutputLayout: " << new_count << " output(s)\n";
     for (size_t i = 0; i < new_count; ++i) {
@@ -2554,6 +2603,8 @@ void WaylandBridge::screencopyManagerCaptureOutput(wl_client* client, wl_resourc
         w = self->output_infos_[output_idx].width_;
         h = self->output_infos_[output_idx].height_;
     }
+    w = static_cast<uint32_t>(self->pixels(output_idx, static_cast<int32_t>(w)));
+    h = static_cast<uint32_t>(self->pixels(output_idx, static_cast<int32_t>(h)));
     uint32_t stride = w * 4; // XRGB8888 — 4 bytes per pixel
 
     uint32_t ver = wl_resource_get_version(manager_res);
@@ -3693,8 +3744,7 @@ void WaylandBridge::fractionalScaleManagerGetFractionalScale(wl_client* client,
         });
     ss->fractional_scale_res = fs_res;
 
-    // Send initial preferred scale: 120 = 1.0x (denominator is always 120 per protocol).
-    wp_fractional_scale_v1_send_preferred_scale(fs_res, 120);
+    wp_fractional_scale_v1_send_preferred_scale(fs_res, br->preferredScale());
 }
 
 void WaylandBridge::fractionalScaleDestroy(wl_client* /*client*/,

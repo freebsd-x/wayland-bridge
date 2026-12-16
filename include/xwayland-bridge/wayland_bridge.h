@@ -57,6 +57,13 @@ public:
     // Called from the main loop when data arrives on the IPC fd
     void handleIpcMessage(const std::vector<uint8_t>& data, int fd) noexcept;
 
+    // HiDPI: the first output's scale (1.5 = 150%), as the protocol's 120ths, and as the
+    // whole number programs without fractional scales draw at (shown smaller if it's more).
+    [[nodiscard]] uint32_t preferredScale() const noexcept;
+    [[nodiscard]] int32_t wholeScale(size_t output_idx) const noexcept;
+    [[nodiscard]] int32_t pixels(size_t output_idx, int32_t logical) const noexcept;   // of a logical length
+    static void surfaceSetBufferScale(wl_client*, wl_resource*, int32_t) noexcept;
+
     // --- wl_compositor ---
     static void bindCompositor(wl_client*, void*, uint32_t, uint32_t) noexcept;
     static void createSurface(wl_client*, wl_resource*, uint32_t) noexcept;
@@ -633,6 +640,7 @@ struct BufferState {
 
 struct SurfaceState {
     uint32_t id{0};
+    wl_resource* surface{nullptr};                  // the wl_surface itself
     BufferState* pending_buffer{nullptr};
     // A client can destroy a buffer it attached before committing it.
     wl_listener buffer_gone{};
@@ -649,6 +657,10 @@ struct SurfaceState {
     // wp_viewport destination size (-1 = not set, use buffer dimensions)
     int32_t viewport_dst_w{-1};
     int32_t viewport_dst_h{-1};
+    // wl_surface.set_buffer_scale: the buffer's pixels to a logical one, each way
+    int32_t buffer_scale{1};
+    // It was told it's on the first output (programs take the display's scale from that)
+    bool entered{false};
     // wl_subcompositor: non-null when this surface has the subsurface role
     wl_resource* subsurface_resource{nullptr};
     // Ordered list of wl_subsurface child resources (z-order: first = bottommost)
