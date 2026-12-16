@@ -457,7 +457,18 @@ private:
 
     // Clipboard state
     wl_resource*              current_selection_source_{nullptr};
-    std::vector<wl_resource*> data_device_resources_;
+    std::vector<wl_resource*> data_device_resources_, data_offer_resources_;
+    // The desktop's, which is whatever was copied last, here or there (clipboard.cc).
+    enum class Copied : uint8_t { Nothing, Text, Picture } desktop_has_{Copied::Nothing};
+    struct Paste { uint32_t id; int fd; };                // where what's asked for goes
+    std::vector<Paste> pastes_;
+    uint32_t next_paste_{1};
+    struct Copying;                                       // what a client copied, being read
+    std::shared_ptr<Copying> copying_;
+    void clipboardMessage(const shared::XBusMessage& msg, int fd) noexcept;
+    void offerAgain() noexcept;                           // to every client, what can be pasted
+    void pasteFromDesktop(const char* mime, int fd) noexcept;   // takes fd
+    void copyToDesktop() noexcept;                        // what current_selection_source_ has
 
     // surface_id → pending wp_presentation_feedback resources (drained on surfaceCommit)
     std::unordered_map<uint32_t, std::vector<wl_resource*>> pending_feedbacks_;
@@ -583,7 +594,9 @@ struct DataSourceState {
 
 // User data for each wl_data_offer resource.
 struct DataOfferState {
-    wl_resource* source_resource{nullptr}; // the wl_data_source this offer wraps
+    WaylandBridge* bridge{nullptr};
+    wl_resource*   source_resource{nullptr}; // the wl_data_source this offer wraps; none: the desktop's
+    bool           gone{false};              // it had one
 };
 
 // User data for each wp_presentation_feedback resource.

@@ -424,6 +424,8 @@ void WlDisplayDeleter::operator()(wl_display* display) const noexcept {
 
 WaylandBridge::~WaylandBridge() noexcept {
     ipc_connected_ = false;   // surfaces destroyed below have no one left to tell
+    copying_.reset();
+    for (const Paste& p : pastes_) ::close(p.fd);
     if (keymap_fd_ >= 0) ::close(keymap_fd_);
     if (dmabuf_feedback_table_fd_ >= 0) ::close(dmabuf_feedback_table_fd_);
 }
@@ -740,6 +742,8 @@ void WaylandBridge::handleIpcMessage(const std::vector<uint8_t>& data, int fd) n
             if (fd >= 0) ::close(fd);
             if (sc.client_shm_fd >= 0) ::close(sc.client_shm_fd);
             pending_screencopy_.reset();
+        } else if (std::strcmp(xmsg->service_name_, "com.freebsdx.Clipboard") == 0) {
+            clipboardMessage(*xmsg, fd);
         }
         return;
     }
@@ -2831,9 +2835,11 @@ void WaylandBridge::dataDeviceManagerCreateDataSource(wl_client* client,
             // If this was the active selection, clear it
             if (s && s->bridge && s->bridge->current_selection_source_ == r) {
                 s->bridge->current_selection_source_ = nullptr;
-                for (wl_resource* dev : s->bridge->data_device_resources_)
-                    wl_data_device_send_selection(dev, nullptr);
+                s->bridge->offerAgain();       // (the desktop has it still)
             }
+            if (s && s->bridge)
+                for (wl_resource* o : s->bridge->data_offer_resources_)
+                    if (auto* of = static_cast<DataOfferState*>(wl_resource_get_user_data(o)); of->source_resource == r) of->source_resource = nullptr, of->gone = true;
             delete s;
         });
 }
@@ -2898,11 +2904,10 @@ void WaylandBridge::dataDeviceSetSelection(wl_client* /*client*/, wl_resource* d
         wl_data_source_send_cancelled(self->current_selection_source_);
 
     self->current_selection_source_ = source_res;
+    if (source_res) self->copyToDesktop();
 
     // Notify every data device of the new selection
-    for (wl_resource* dev : self->data_device_resources_)
-        self->sendSelectionTo(dev);
-    wl_display_flush_clients(self->display_.get());
+    self->offerAgain();
 }
 
 void WaylandBridge::dataDeviceRelease(wl_client* /*client*/,
@@ -2924,6 +2929,8 @@ void WaylandBridge::dataOfferReceive(wl_client* /*client*/, wl_resource* offer_r
         // Ask the source client to write the requested MIME type to fd.
         // libwayland sends fd via SCM_RIGHTS on the source client's socket.
         wl_data_source_send_send(state->source_resource, mime_type, fd);
+    } else if (state && state->bridge && !state->gone) {
+        return state->bridge->pasteFromDesktop(mime_type, fd);
     }
     ::close(fd); // bridge's copy; kernel duplicated it for the source client above
 }
@@ -2949,28 +2956,33 @@ void WaylandBridge::dataOfferSetActions(wl_client* /*client*/, wl_resource* /*of
 void WaylandBridge::sendSelectionTo(wl_resource* device_res) noexcept {
     wl_client* client = wl_resource_get_client(device_res);
 
-    if (!current_selection_source_) {
+    if (!current_selection_source_ && desktop_has_ == Copied::Nothing) {
         wl_data_device_send_selection(device_res, nullptr);
         return;
     }
 
-    auto* src_state = static_cast<DataSourceState*>(
-        wl_resource_get_user_data(current_selection_source_));
-    if (!src_state) return;
+    auto* src_state = current_selection_source_ ? static_cast<DataSourceState*>(wl_resource_get_user_data(current_selection_source_)) : nullptr;
+    if (current_selection_source_ && !src_state) return;
+    static const std::vector<std::string> kText{"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"}, kPicture{"image/png"};
+    const auto& mimes = src_state ? src_state->mime_types : desktop_has_ == Copied::Picture ? kPicture : kText;
 
     uint32_t ver = wl_resource_get_version(device_res);
     wl_resource* offer = wl_resource_create(client, &wl_data_offer_interface, ver, 0);
 
-    auto* offer_state = new DataOfferState{current_selection_source_};
+    if (!offer) return;
+    auto* offer_state = new DataOfferState{this, current_selection_source_};
+    data_offer_resources_.push_back(offer);
     wl_resource_set_implementation(offer, &data_offer_implementation, offer_state,
         [](wl_resource* r) {
-            delete static_cast<DataOfferState*>(wl_resource_get_user_data(r));
+            auto* of = static_cast<DataOfferState*>(wl_resource_get_user_data(r));
+            if (of->bridge) std::erase(of->bridge->data_offer_resources_, r);
+            delete of;
         });
 
     // data_offer event must precede selection so the client knows the object
     wl_data_device_send_data_offer(device_res, offer);
 
-    for (const auto& mime : src_state->mime_types)
+    for (const auto& mime : mimes)
         wl_data_offer_send_offer(offer, mime.c_str());
 
     wl_data_device_send_selection(device_res, offer);
