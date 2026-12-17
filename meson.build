@@ -16,6 +16,7 @@ inc_dir = include_directories('include', '../../include', '../xserver/include')
 src_files = [
   'src/main.cc',
   'src/wayland_bridge.cc',
+  'src/clipboard.cc',
   'src/xwayland_manager.cc',
   '../xserver/src/ipc_socket.cc',
   '../xserver/src/xbus_message_pool.cc',
