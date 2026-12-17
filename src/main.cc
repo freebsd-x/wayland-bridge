@@ -3,6 +3,8 @@
 #include "shared/protocol.h"
 #include <iostream>
 #include <vector>
+#include <algorithm>
+#include <utility>
 #include <array>
 #include <sys/poll.h>
 #include <sys/socket.h>
@@ -74,6 +76,9 @@ int main() {
     fds[2].fd     = xwl_mgr.wmFd(); // -1 if Xwayland not running → poll ignores it
     fds[2].events = POLLIN;
 
+    std::vector<uint8_t> part;   // the first part of a message from the desktop whose rest hasn't come
+    int part_fd = -1;             // (and the descriptor that came with it)
+    bool peer_marks = false;      // the desktop marks its messages' ends (MSG_EOR): one without is a part
     while (running) {
         const int ret = poll(fds.data(), fds.size(), 100);
 
@@ -98,13 +103,17 @@ int main() {
                 // IpcSocket::receiveMessage() is used indirectly; call bridge helper
                 // We drain in a loop so a burst of SurfaceReady events doesn't lag
                 while (true) {
+                    // (The desktop may send a message in two parts, when our buffer is nearly
+                    // full: FreeBSD marks the last with MSG_EOR. The first waits for the rest.)
                     // Use the socket directly via the stored fd so we don't need to
                     // expose receiveMessage() from WaylandBridge's private IpcSocket.
                     // Instead, we read the raw bytes and hand them to handleIpcMessage().
                     char buf[4096];
                     char ctrl[CMSG_SPACE(sizeof(int))]{};
 
-                    struct iovec iov{ .iov_base = buf, .iov_len = sizeof(buf) };
+                    const size_t had = std::min(part.size(), sizeof(buf));
+                    std::memcpy(buf, part.data(), had);
+                    struct iovec iov{ .iov_base = buf + had, .iov_len = sizeof(buf) - had };
                     struct msghdr mh{};
                     mh.msg_iov        = &iov;
                     mh.msg_iovlen     = 1;
@@ -122,16 +131,28 @@ int main() {
                     }
                     if (n < 0) break;
 
-                    int received_fd = -1;
                     if (auto* cmsg = CMSG_FIRSTHDR(&mh);
                         cmsg && cmsg->cmsg_level == SOL_SOCKET &&
                         cmsg->cmsg_type == SCM_RIGHTS) {
-                        std::memcpy(&received_fd, CMSG_DATA(cmsg), sizeof(int));
+                        int got_fd = -1;
+                        std::memcpy(&got_fd, CMSG_DATA(cmsg), sizeof(int));
+                        if (part_fd >= 0) close(part_fd);
+                        part_fd = got_fd;
                     }
+                    const size_t len = had + static_cast<size_t>(n);
+#ifdef __FreeBSD__
+                    if (mh.msg_flags & MSG_EOR) peer_marks = true;
+                    if (peer_marks && !(mh.msg_flags & (MSG_EOR | MSG_TRUNC)) && len < sizeof(buf)) {
+                        part.assign(buf, buf + len);   // its rest comes later
+                        continue;
+                    }
+#endif
+                    part.clear();
+                    const int received_fd = std::exchange(part_fd, -1);
 
                     std::vector<uint8_t> data(
                         reinterpret_cast<uint8_t*>(buf),
-                        reinterpret_cast<uint8_t*>(buf) + n);
+                        reinterpret_cast<uint8_t*>(buf) + len);
                     bridge->handleIpcMessage(data, received_fd);
                     if (received_fd >= 0) close(received_fd);
                 }
