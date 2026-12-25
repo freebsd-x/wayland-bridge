@@ -36,6 +36,12 @@ int main() {
     }
 
     auto bridge = std::move(bridge_res.value());
+    // The desktop starts us, and we end with it (below): gone already, before we could
+    // connect, it would leave us here for good.
+    if (bridge->ipcFd() < 0) {
+        std::cerr << "[xwayland-bridge] no compositor to connect to; exiting\n";
+        return 1;
+    }
     std::cout << "[xwayland-bridge] Ready to accept standard Wayland applications.\n";
 
     // Spawn Xwayland connected to the bridge's Wayland socket
@@ -71,7 +77,7 @@ int main() {
     std::array<pollfd, 3> fds{};
     fds[0].fd     = bridge->getEventFd();
     fds[0].events = POLLIN;
-    fds[1].fd     = bridge->ipcFd(); // -1 if compositor not connected → poll ignores it
+    fds[1].fd     = bridge->ipcFd(); // (connected: checked above)
     fds[1].events = POLLIN;
     fds[2].fd     = xwl_mgr.wmFd(); // -1 if Xwayland not running → poll ignores it
     fds[2].events = POLLIN;
