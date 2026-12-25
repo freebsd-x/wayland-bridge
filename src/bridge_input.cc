@@ -1,0 +1,667 @@
+// The pointer, keyboard and touch: wl_seat, the compositor's input passed on, relative and locked
+// pointers, cursor shapes, and text input.
+
+#include "bridge_common.h"
+
+namespace fbx::xwayland {
+
+static const struct wl_seat_interface seat_implementation = {
+    .get_pointer  = WaylandBridge::seatGetPointer,
+    .get_keyboard = WaylandBridge::seatGetKeyboard,
+    .get_touch    = WaylandBridge::seatGetTouch,
+    .release      = WaylandBridge::seatRelease
+};
+
+static const struct wl_pointer_interface pointer_implementation = {
+    .set_cursor = [](wl_client*, wl_resource*, uint32_t, wl_resource*,
+                     int32_t, int32_t) noexcept {},
+    .release    = [](wl_client*, wl_resource* r) noexcept { wl_resource_destroy(r); }
+};
+
+static const struct wl_keyboard_interface keyboard_implementation = {
+    .release = [](wl_client*, wl_resource* r) noexcept { wl_resource_destroy(r); }
+};
+
+static const struct wl_touch_interface touch_implementation = {
+    .release = [](wl_client*, wl_resource* r) noexcept { wl_resource_destroy(r); }
+};
+
+static const struct zwp_relative_pointer_v1_interface relative_pointer_implementation = {
+    .destroy = WaylandBridge::relativePointerDestroy
+};
+
+static const struct zwp_relative_pointer_manager_v1_interface relative_pointer_manager_implementation = {
+    .destroy              = WaylandBridge::relativePointerManagerDestroy,
+    .get_relative_pointer = WaylandBridge::relativePointerManagerGetRelativePointer
+};
+
+static const struct zwp_locked_pointer_v1_interface locked_pointer_implementation = {
+    .destroy                   = WaylandBridge::lockedPointerDestroy,
+    .set_cursor_position_hint  = WaylandBridge::lockedPointerSetCursorPositionHint,
+    .set_region                = WaylandBridge::lockedPointerSetRegion
+};
+
+static const struct zwp_confined_pointer_v1_interface confined_pointer_implementation = {
+    .destroy    = WaylandBridge::confinedPointerDestroy,
+    .set_region = WaylandBridge::confinedPointerSetRegion
+};
+
+static const struct zwp_pointer_constraints_v1_interface pointer_constraints_implementation = {
+    .destroy          = WaylandBridge::pointerConstraintsDestroy,
+    .lock_pointer     = WaylandBridge::pointerConstraintsLockPointer,
+    .confine_pointer  = WaylandBridge::pointerConstraintsConfinePointer
+};
+
+static const struct wp_cursor_shape_manager_v1_interface cursor_shape_manager_implementation = {
+    .destroy           = WaylandBridge::cursorShapeManagerDestroy,
+    .get_pointer       = WaylandBridge::cursorShapeManagerGetPointer,
+    .get_tablet_tool_v2 = WaylandBridge::cursorShapeManagerGetTabletToolV2
+};
+
+static const struct wp_cursor_shape_device_v1_interface cursor_shape_device_implementation = {
+    .destroy   = WaylandBridge::cursorShapeDeviceDestroy,
+    .set_shape = WaylandBridge::cursorShapeDeviceSetShape
+};
+
+static const struct zwp_text_input_v3_interface text_input_v3_implementation = {
+    .destroy                 = WaylandBridge::textInputDestroy,
+    .enable                  = WaylandBridge::textInputEnable,
+    .disable                 = WaylandBridge::textInputDisable,
+    .set_surrounding_text    = WaylandBridge::textInputSetSurroundingText,
+    .set_text_change_cause   = WaylandBridge::textInputSetTextChangeCause,
+    .set_content_type        = WaylandBridge::textInputSetContentType,
+    .set_cursor_rectangle    = WaylandBridge::textInputSetCursorRectangle,
+    .commit                  = WaylandBridge::textInputCommit
+};
+
+static const struct zwp_text_input_manager_v3_interface text_input_manager_v3_implementation = {
+    .destroy         = WaylandBridge::textInputManagerDestroy,
+    .get_text_input  = WaylandBridge::textInputManagerGetTextInput
+};
+
+// ============================================================
+// wl_seat
+// ============================================================
+
+void WaylandBridge::bindSeat(wl_client* client, void* data,
+                              uint32_t version, uint32_t id) noexcept {
+    wl_resource* resource = wl_resource_create(client, &wl_seat_interface, version, id);
+    wl_resource_set_implementation(resource, &seat_implementation, data, nullptr);
+
+    wl_seat_send_capabilities(resource,
+        WL_SEAT_CAPABILITY_KEYBOARD | WL_SEAT_CAPABILITY_POINTER);
+
+    if (version >= 2)
+        wl_seat_send_name(resource, "seat0");
+
+    std::cout << "[xwayland-bridge] Client bound wl_seat.\n";
+}
+
+void WaylandBridge::seatGetPointer(wl_client* client, wl_resource* seat_res,
+                                    uint32_t id) noexcept {
+    auto* self = static_cast<WaylandBridge*>(wl_resource_get_user_data(seat_res));
+    uint32_t ver = wl_resource_get_version(seat_res);
+    wl_resource* ptr = wl_resource_create(client, &wl_pointer_interface, ver, id);
+    wl_resource_set_implementation(ptr, &pointer_implementation, self,
+        [](wl_resource* r) {
+            auto* bridge = static_cast<WaylandBridge*>(wl_resource_get_user_data(r));
+            if (bridge) {
+                auto& v = bridge->pointer_resources_;
+                v.erase(std::remove(v.begin(), v.end(), r), v.end());
+            }
+        });
+    self->pointer_resources_.push_back(ptr);
+
+    // Already over one of this client's surfaces?
+    if (self->pointer_surface_ && wl_resource_get_client(self->pointer_surface_) == client)
+        wl_pointer_send_enter(ptr, ++self->pointer_serial_, self->pointer_surface_,
+            wl_fixed_from_double(self->cursor_x_),
+            wl_fixed_from_double(self->cursor_y_));
+}
+
+// Tell the clients concerned the pointer has moved on from one surface to another.
+void WaylandBridge::setPointerSurface(wl_resource* surface) noexcept {
+    if (surface == pointer_surface_) return;
+    auto each = [this](wl_resource* of, auto send) {
+        for (wl_resource* ptr : pointer_resources_) {
+            if (wl_resource_get_client(ptr) != wl_resource_get_client(of)) continue;
+            send(ptr);
+            if (wl_resource_get_version(ptr) >= WL_POINTER_FRAME_SINCE_VERSION)
+                wl_pointer_send_frame(ptr);
+        }
+    };
+    if (wl_resource* old = pointer_surface_)
+        each(old, [&](wl_resource* ptr) { wl_pointer_send_leave(ptr, ++pointer_serial_, old); });
+    pointer_surface_ = surface;
+    if (surface)
+        each(surface, [&](wl_resource* ptr) {
+            wl_pointer_send_enter(ptr, ++pointer_serial_, surface,
+                wl_fixed_from_double(cursor_x_), wl_fixed_from_double(cursor_y_));
+        });
+}
+
+void WaylandBridge::focusKeyboard(wl_resource* surface) noexcept {
+    if (surface == keyboard_focus_surface_) return;
+    struct wl_array keys;
+    wl_array_init(&keys);
+    if (wl_resource* old = keyboard_focus_surface_) {
+        sendTextInputLeave(old);
+        for (wl_resource* kbd : keyboard_resources_)
+            if (wl_resource_get_client(kbd) == wl_resource_get_client(old))
+                wl_keyboard_send_leave(kbd, ++keyboard_serial_, old);
+    }
+    keyboard_focus_surface_ = surface;
+    for (wl_resource* kbd : keyboard_resources_)
+        if (wl_resource_get_client(kbd) == wl_resource_get_client(surface))
+            wl_keyboard_send_enter(kbd, ++keyboard_serial_, surface, &keys);
+    wl_array_release(&keys);
+    sendTextInputEnter(surface);
+}
+
+void WaylandBridge::seatGetKeyboard(wl_client* client, wl_resource* seat_res,
+                                     uint32_t id) noexcept {
+    auto* self = static_cast<WaylandBridge*>(wl_resource_get_user_data(seat_res));
+    uint32_t ver = wl_resource_get_version(seat_res);
+    wl_resource* kbd = wl_resource_create(client, &wl_keyboard_interface, ver, id);
+    wl_resource_set_implementation(kbd, &keyboard_implementation, self,
+        [](wl_resource* r) {
+            auto* bridge = static_cast<WaylandBridge*>(wl_resource_get_user_data(r));
+            if (bridge) {
+                auto& v = bridge->keyboard_resources_;
+                v.erase(std::remove(v.begin(), v.end(), r), v.end());
+            }
+        });
+    self->keyboard_resources_.push_back(kbd);
+
+    // Send the XKB keymap (or a null keymap if setup failed)
+    if (self->keymap_fd_ >= 0) {
+        wl_keyboard_send_keymap(kbd, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1,
+                                self->keymap_fd_,
+                                static_cast<uint32_t>(self->keymap_size_));
+    } else {
+        int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        wl_keyboard_send_keymap(kbd, WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP, devnull, 0);
+        if (devnull >= 0) close(devnull);
+    }
+
+    // key-repeat rate and delay (v4+): 25 keys/sec, 400 ms initial delay
+    if (ver >= 4)
+        wl_keyboard_send_repeat_info(kbd, 25, 400);
+
+    // Send enter for the currently focused surface (if it belongs to this client)
+    if (self->keyboard_focus_surface_ &&
+        wl_resource_get_client(self->keyboard_focus_surface_) == client) {
+        struct wl_array keys; wl_array_init(&keys);
+        wl_keyboard_send_enter(kbd, ++self->keyboard_serial_,
+                               self->keyboard_focus_surface_, &keys);
+        wl_array_release(&keys);
+    }
+
+    std::cout << "[xwayland-bridge] Client bound wl_keyboard (v" << ver << ").\n";
+}
+
+void WaylandBridge::seatGetTouch(wl_client* client, wl_resource* /*resource*/,
+                                  uint32_t id) noexcept {
+    // Touch was not advertised in capabilities; create a graceful stub anyway
+    wl_resource* touch = wl_resource_create(client, &wl_touch_interface, 1, id);
+    wl_resource_set_implementation(touch, &touch_implementation, nullptr, nullptr);
+}
+
+void WaylandBridge::seatRelease(wl_client* /*client*/, wl_resource* resource) noexcept {
+    wl_resource_destroy(resource);
+}
+
+// ============================================================
+// InputMessage translation → Wayland pointer events
+// ============================================================
+
+void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept {
+    using namespace shared;
+
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint32_t time_ms = static_cast<uint32_t>(
+        static_cast<uint64_t>(ts.tv_sec) * 1000u +
+        static_cast<uint64_t>(ts.tv_nsec) / 1000000u);
+
+    // Pointer events go to the app whose surface the pointer is over, nobody else.
+    auto pointerOwner = [this](wl_resource* ptr) {
+        return pointer_surface_ && wl_resource_get_client(ptr) == wl_resource_get_client(pointer_surface_);
+    };
+
+    if (msg.type_ == InputEventType::PointerSurface) {
+        auto it = surface_resources_.find(static_cast<uint32_t>(msg.value_a_));
+        setPointerSurface(it == surface_resources_.end() ? nullptr : it->second);
+    } else if (msg.type_ == InputEventType::MouseMove) {
+        // The compositor sends the position within what it shows of the surface, its
+        // window geometry. A client's buffer can extend beyond that (Chromium draws its
+        // shadow there), and Wayland positions count from the buffer's corner.
+        float x = static_cast<float>(msg.value_a_);
+        float y = static_cast<float>(msg.value_b_);
+        if (pointer_surface_) {
+            if (auto* st = static_cast<SurfaceState*>(wl_resource_get_user_data(pointer_surface_))) {
+                x += static_cast<float>(st->geom_x);
+                y += static_cast<float>(st->geom_y);
+            }
+        }
+        const float dx = x - cursor_x_;
+        const float dy = y - cursor_y_;
+
+        // Relative motion goes to registered relative-pointer resources.
+        if (!relative_pointer_resources_.empty()) {
+            uint64_t us = static_cast<uint64_t>(ts.tv_sec) * 1000000u +
+                          static_cast<uint64_t>(ts.tv_nsec) / 1000u;
+            uint32_t utime_hi = static_cast<uint32_t>(us >> 32);
+            uint32_t utime_lo = static_cast<uint32_t>(us);
+            wl_fixed_t fx = wl_fixed_from_double(dx);
+            wl_fixed_t fy = wl_fixed_from_double(dy);
+            for (wl_resource* rp : relative_pointer_resources_)
+                zwp_relative_pointer_v1_send_relative_motion(
+                    rp, utime_hi, utime_lo, fx, fy, fx, fy);
+        }
+
+        cursor_x_ = x;
+        cursor_y_ = y;
+        // Absolute wl_pointer.motion only when the pointer is not locked.
+        if (!pointer_locked_) {
+            wl_fixed_t ax = wl_fixed_from_double(cursor_x_);
+            wl_fixed_t ay = wl_fixed_from_double(cursor_y_);
+            for (wl_resource* ptr : pointer_resources_) {
+                if (!pointerOwner(ptr)) continue;
+                wl_pointer_send_motion(ptr, time_ms, ax, ay);
+                if (wl_resource_get_version(ptr) >= WL_POINTER_FRAME_SINCE_VERSION)
+                    wl_pointer_send_frame(ptr);
+            }
+        }
+        notifyActivity();
+    } else if (msg.type_ == InputEventType::MouseButton) {
+        uint32_t button = static_cast<uint32_t>(msg.value_a_); // raw Linux BTN_* code
+        uint32_t state  = static_cast<uint32_t>(msg.value_b_); // 1=pressed, 0=released
+
+        // A press outside the open popups dismisses them (innermost first): the grab
+        // stack holds them outermost-first, so from the back. A press inside one is for
+        // that popup. Dismissing it first would lose the click on the menu item.
+        bool on_popup = false;
+        for (wl_resource* grab : active_popup_grabs_) {
+            auto* pop = static_cast<PopupState*>(wl_resource_get_user_data(grab));
+            if (pop && pop->surface_state && pointer_surface_ &&
+                pop->surface_state == wl_resource_get_user_data(pointer_surface_))
+                on_popup = true;
+        }
+        if (state == 1 && !on_popup && !active_popup_grabs_.empty()) {
+            wl_resource* top_popup = active_popup_grabs_.back();
+            auto* pop = static_cast<PopupState*>(wl_resource_get_user_data(top_popup));
+            if (pop) {
+                xdg_popup_send_popup_done(top_popup);
+                active_popup_grabs_.pop_back();
+                pop->has_grab = false;
+            }
+        }
+
+        // Clicking a window focuses it, as the compositor has just done.
+        if (state == 1 && pointer_surface_) {
+            auto* st = static_cast<SurfaceState*>(wl_resource_get_user_data(pointer_surface_));
+            if (st && st->xdg_toplevel) focusKeyboard(pointer_surface_);
+        }
+
+        for (wl_resource* ptr : pointer_resources_) {
+            if (!pointerOwner(ptr)) continue;
+            wl_pointer_send_button(ptr, ++pointer_serial_, time_ms, button, state);
+            if (wl_resource_get_version(ptr) >= WL_POINTER_FRAME_SINCE_VERSION)
+                wl_pointer_send_frame(ptr);
+        }
+    } else if (msg.type_ == InputEventType::MouseWheel && !pointer_resources_.empty()) {
+        const int32_t turned = msg.value_b_; // positive = scroll down; kWheelNotch a notch
+        if (turned != 0) {
+            for (wl_resource* ptr : pointer_resources_) {
+                if (!pointerOwner(ptr)) continue;
+                wl_pointer_send_axis(ptr, time_ms,
+                    WL_POINTER_AXIS_VERTICAL_SCROLL,
+                    wl_fixed_from_double(turned * 10.0 / shared::kWheelNotch));   // (10 a notch, as Wayland's own)
+                if (wl_resource_get_version(ptr) >= WL_POINTER_FRAME_SINCE_VERSION)
+                    wl_pointer_send_frame(ptr);
+            }
+        }
+    } else if (msg.type_ == InputEventType::KeyPress && !keyboard_resources_.empty()) {
+        uint32_t keycode   = static_cast<uint32_t>(msg.value_a_);
+        uint32_t key_state = static_cast<uint32_t>(msg.value_b_); // 1=pressed, 0=released
+
+        // Map our modifier bitmask to XKB modifier indices
+        uint32_t mods_depressed = 0;
+        if (msg.modifiers_ & 1) mods_depressed |= (1u << xkb_mod_shift_);
+        if (msg.modifiers_ & 2) mods_depressed |= (1u << xkb_mod_ctrl_);
+        if (msg.modifiers_ & 4) mods_depressed |= (1u << xkb_mod_alt_);
+        if (msg.modifiers_ & 8) mods_depressed |= (1u << xkb_mod_logo_);
+
+        // Keys go to the focused app only: anyone else hearing them is a keylogger.
+        for (wl_resource* kbd : keyboard_resources_) {
+            if (!keyboard_focus_surface_ ||
+                wl_resource_get_client(kbd) != wl_resource_get_client(keyboard_focus_surface_)) continue;
+            // Modifiers first: they're what the key that follows is read with.
+            wl_keyboard_send_modifiers(kbd, ++keyboard_serial_,
+                mods_depressed, 0, 0, 0);
+            wl_keyboard_send_key(kbd, ++keyboard_serial_, time_ms, keycode,
+                key_state ? WL_KEYBOARD_KEY_STATE_PRESSED
+                          : WL_KEYBOARD_KEY_STATE_RELEASED);
+        }
+        notifyActivity();
+        // Plain typing is these key events: clients turn them into text with the keymap.
+        // Sending it through zwp_text_input_v3 as well typed every character twice.
+    }
+
+    wl_display_flush_clients(display_.get());
+}
+
+void WaylandBridge::signalCursorLock(bool locked) noexcept {
+    if (!ipc_connected_) return;
+    shared::XBusMessage msg{};
+    std::strncpy(msg.service_name_, "com.freebsdx.Input", sizeof(msg.service_name_) - 1);
+    msg.opcode_ = locked ? 0x01u : 0x02u;
+    std::span<const uint8_t> span(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+    (void)xserver_client_->sendMessage(span);
+}
+
+// ============================================================
+// zwp_relative_pointer_manager_v1 + zwp_relative_pointer_v1
+// ============================================================
+
+void WaylandBridge::bindRelativePointerManager(wl_client* client, void* data,
+                                                uint32_t version, uint32_t id) noexcept {
+    wl_resource* res = wl_resource_create(
+        client, &zwp_relative_pointer_manager_v1_interface, version, id);
+    wl_resource_set_implementation(res, &relative_pointer_manager_implementation, data, nullptr);
+}
+
+void WaylandBridge::relativePointerManagerDestroy(wl_client*, wl_resource* res) noexcept {
+    wl_resource_destroy(res);
+}
+
+void WaylandBridge::relativePointerManagerGetRelativePointer(
+        wl_client* client, wl_resource* manager_res, uint32_t id,
+        wl_resource* /*pointer_res*/) noexcept {
+    auto* self = static_cast<WaylandBridge*>(wl_resource_get_user_data(manager_res));
+    wl_resource* rp = wl_resource_create(
+        client, &zwp_relative_pointer_v1_interface,
+        wl_resource_get_version(manager_res), id);
+
+    auto* rd = new RelativePointerData{self};
+    wl_resource_set_implementation(rp, &relative_pointer_implementation, rd,
+        [](wl_resource* r) {
+            auto* d = static_cast<RelativePointerData*>(wl_resource_get_user_data(r));
+            if (d && d->bridge) {
+                auto& v = d->bridge->relative_pointer_resources_;
+                v.erase(std::remove(v.begin(), v.end(), r), v.end());
+            }
+            delete d;
+        });
+    self->relative_pointer_resources_.push_back(rp);
+    std::cout << "[xwayland-bridge] Client bound zwp_relative_pointer_v1.\n";
+}
+
+void WaylandBridge::relativePointerDestroy(wl_client*, wl_resource* res) noexcept {
+    wl_resource_destroy(res);
+}
+
+// ============================================================
+// zwp_pointer_constraints_v1 + zwp_locked_pointer_v1 + zwp_confined_pointer_v1
+// ============================================================
+
+void WaylandBridge::bindPointerConstraints(wl_client* client, void* data,
+                                            uint32_t version, uint32_t id) noexcept {
+    wl_resource* res = wl_resource_create(
+        client, &zwp_pointer_constraints_v1_interface, version, id);
+    wl_resource_set_implementation(res, &pointer_constraints_implementation, data, nullptr);
+}
+
+void WaylandBridge::pointerConstraintsDestroy(wl_client*, wl_resource* res) noexcept {
+    wl_resource_destroy(res);
+}
+
+void WaylandBridge::pointerConstraintsLockPointer(
+        wl_client* client, wl_resource* constraints_res, uint32_t id,
+        wl_resource* surface_res, wl_resource* /*pointer_res*/,
+        wl_resource* /*region_res*/, uint32_t /*lifetime*/) noexcept {
+    auto* self = static_cast<WaylandBridge*>(wl_resource_get_user_data(constraints_res));
+
+    wl_resource* lp = wl_resource_create(
+        client, &zwp_locked_pointer_v1_interface,
+        wl_resource_get_version(constraints_res), id);
+
+    auto* ld = new LockedPointerData{self, surface_res};
+    wl_resource_set_implementation(lp, &locked_pointer_implementation, ld,
+        [](wl_resource* r) {
+            auto* d = static_cast<LockedPointerData*>(wl_resource_get_user_data(r));
+            if (d && d->bridge && d->bridge->locked_pointer_resource_ == r) {
+                d->bridge->pointer_locked_ = false;
+                d->bridge->locked_pointer_resource_ = nullptr;
+                d->bridge->signalCursorLock(false);
+                zwp_locked_pointer_v1_send_unlocked(r);
+                std::cout << "[xwayland-bridge] Pointer unlocked.\n";
+            }
+            delete d;
+        });
+
+    self->locked_pointer_resource_ = lp;
+    self->pointer_locked_ = true;
+    self->signalCursorLock(true);
+    zwp_locked_pointer_v1_send_locked(lp);
+    std::cout << "[xwayland-bridge] Pointer locked by client.\n";
+}
+
+void WaylandBridge::pointerConstraintsConfinePointer(
+        wl_client* client, wl_resource* constraints_res, uint32_t id,
+        wl_resource* surface_res, wl_resource* /*pointer_res*/,
+        wl_resource* /*region_res*/, uint32_t /*lifetime*/) noexcept {
+    auto* self = static_cast<WaylandBridge*>(wl_resource_get_user_data(constraints_res));
+
+    wl_resource* cp = wl_resource_create(
+        client, &zwp_confined_pointer_v1_interface,
+        wl_resource_get_version(constraints_res), id);
+
+    auto* cd = new ConfinedPointerData{self, surface_res};
+    wl_resource_set_implementation(cp, &confined_pointer_implementation, cd,
+        [](wl_resource* r) {
+            auto* d = static_cast<ConfinedPointerData*>(wl_resource_get_user_data(r));
+            if (d && d->bridge) {
+                zwp_confined_pointer_v1_send_unconfined(r);
+            }
+            delete d;
+        });
+
+    zwp_confined_pointer_v1_send_confined(cp);
+    std::cout << "[xwayland-bridge] Pointer confined by client.\n";
+}
+
+void WaylandBridge::lockedPointerDestroy(wl_client*, wl_resource* res) noexcept {
+    wl_resource_destroy(res); // destructor lambda above handles unlock
+}
+
+void WaylandBridge::lockedPointerSetCursorPositionHint(wl_client*, wl_resource* /*res*/,
+                                                        wl_fixed_t /*x*/, wl_fixed_t /*y*/) noexcept {
+    // Hint where to warp the cursor on unlock; ignored (DRM cursor stays put)
+}
+
+void WaylandBridge::lockedPointerSetRegion(wl_client*, wl_resource*, wl_resource*) noexcept {}
+
+void WaylandBridge::confinedPointerDestroy(wl_client*, wl_resource* res) noexcept {
+    wl_resource_destroy(res);
+}
+
+void WaylandBridge::confinedPointerSetRegion(wl_client*, wl_resource*, wl_resource*) noexcept {}
+
+// ============================================================
+// zwp_text_input_manager_v3 + zwp_text_input_v3
+// ============================================================
+
+void WaylandBridge::bindTextInputManager(wl_client* client, void* data,
+                                          uint32_t version, uint32_t id) noexcept {
+    wl_resource* res = wl_resource_create(client,
+        &zwp_text_input_manager_v3_interface, version, id);
+    wl_resource_set_implementation(res, &text_input_manager_v3_implementation, data, nullptr);
+}
+
+void WaylandBridge::textInputManagerDestroy(wl_client* /*client*/,
+                                             wl_resource* resource) noexcept {
+    wl_resource_destroy(resource);
+}
+
+void WaylandBridge::textInputManagerGetTextInput(wl_client* client, wl_resource* mgr,
+                                                  uint32_t id, wl_resource* /*seat*/) noexcept {
+    auto* self = static_cast<WaylandBridge*>(wl_resource_get_user_data(mgr));
+    auto* tis  = new TextInputState{ .bridge = self };
+
+    wl_resource* ti = wl_resource_create(client, &zwp_text_input_v3_interface, 1, id);
+    wl_resource_set_implementation(ti, &text_input_v3_implementation, tis,
+        [](wl_resource* res) {
+            auto* s = static_cast<TextInputState*>(wl_resource_get_user_data(res));
+            if (s && s->bridge) {
+                auto& v = s->bridge->text_input_resources_;
+                v.erase(std::remove(v.begin(), v.end(), res), v.end());
+            }
+            delete s;
+        });
+
+    self->text_input_resources_.push_back(ti);
+
+    // If there is already a keyboard-focused surface belonging to this client, send enter now
+    if (self->keyboard_focus_surface_ &&
+        wl_resource_get_client(self->keyboard_focus_surface_) == client) {
+        tis->focused_surface = self->keyboard_focus_surface_;
+        zwp_text_input_v3_send_enter(ti, self->keyboard_focus_surface_);
+    }
+}
+
+void WaylandBridge::textInputDestroy(wl_client* /*client*/,
+                                      wl_resource* resource) noexcept {
+    wl_resource_destroy(resource);
+}
+
+void WaylandBridge::textInputEnable(wl_client* /*client*/,
+                                     wl_resource* resource) noexcept {
+    auto* tis = static_cast<TextInputState*>(wl_resource_get_user_data(resource));
+    if (tis) tis->pending_enabled = true;
+}
+
+void WaylandBridge::textInputDisable(wl_client* /*client*/,
+                                      wl_resource* resource) noexcept {
+    auto* tis = static_cast<TextInputState*>(wl_resource_get_user_data(resource));
+    if (tis) tis->pending_enabled = false;
+}
+
+void WaylandBridge::textInputSetSurroundingText(wl_client* /*client*/,
+                                                 wl_resource* /*resource*/,
+                                                 const char* /*text*/,
+                                                 int32_t /*cursor*/,
+                                                 int32_t /*anchor*/) noexcept {
+    // Stored for IME context — ignored without an IME daemon
+}
+
+void WaylandBridge::textInputSetTextChangeCause(wl_client* /*client*/,
+                                                 wl_resource* /*resource*/,
+                                                 uint32_t /*cause*/) noexcept {}
+
+void WaylandBridge::textInputSetContentType(wl_client* /*client*/,
+                                             wl_resource* /*resource*/,
+                                             uint32_t /*hint*/,
+                                             uint32_t /*purpose*/) noexcept {}
+
+void WaylandBridge::textInputSetCursorRectangle(wl_client* /*client*/,
+                                                 wl_resource* /*resource*/,
+                                                 int32_t /*x*/, int32_t /*y*/,
+                                                 int32_t /*width*/, int32_t /*height*/) noexcept {}
+
+void WaylandBridge::textInputCommit(wl_client* /*client*/,
+                                     wl_resource* resource) noexcept {
+    auto* tis = static_cast<TextInputState*>(wl_resource_get_user_data(resource));
+    if (!tis) return;
+    ++tis->serial;
+    tis->enabled = tis->pending_enabled;
+}
+
+void WaylandBridge::sendTextInputEnter(wl_resource* surface) noexcept {
+    if (!surface) return;
+    wl_client* client = wl_resource_get_client(surface);
+    for (wl_resource* ti : text_input_resources_) {
+        if (wl_resource_get_client(ti) != client) continue;
+        auto* tis = static_cast<TextInputState*>(wl_resource_get_user_data(ti));
+        if (tis) tis->focused_surface = surface;
+        zwp_text_input_v3_send_enter(ti, surface);
+    }
+}
+
+void WaylandBridge::sendTextInputLeave(wl_resource* surface) noexcept {
+    if (!surface) return;
+    wl_client* client = wl_resource_get_client(surface);
+    for (wl_resource* ti : text_input_resources_) {
+        if (wl_resource_get_client(ti) != client) continue;
+        auto* tis = static_cast<TextInputState*>(wl_resource_get_user_data(ti));
+        if (tis) {
+            tis->focused_surface = nullptr;
+            tis->enabled         = false;
+            tis->pending_enabled = false;
+        }
+        zwp_text_input_v3_send_leave(ti, surface);
+    }
+}
+
+// ============================================================
+// wp_cursor_shape_manager_v1 + wp_cursor_shape_device_v1
+// ============================================================
+
+void WaylandBridge::bindCursorShapeManager(wl_client* client, void* data,
+                                            uint32_t version, uint32_t id) noexcept {
+    wl_resource* res = wl_resource_create(client, &wp_cursor_shape_manager_v1_interface,
+                                           static_cast<int>(version), id);
+    wl_resource_set_implementation(res, &cursor_shape_manager_implementation, data, nullptr);
+}
+
+void WaylandBridge::cursorShapeManagerDestroy(wl_client* /*client*/,
+                                               wl_resource* resource) noexcept {
+    wl_resource_destroy(resource);
+}
+
+void WaylandBridge::cursorShapeManagerGetPointer(wl_client* client, wl_resource* manager,
+                                                  uint32_t id,
+                                                  wl_resource* /*pointer*/) noexcept {
+    auto* br = static_cast<WaylandBridge*>(wl_resource_get_user_data(manager));
+    auto* ds = new CursorShapeDeviceState{br};
+    wl_resource* dev = wl_resource_create(client, &wp_cursor_shape_device_v1_interface, 1, id);
+    wl_resource_set_implementation(dev, &cursor_shape_device_implementation, ds,
+        [](wl_resource* r) {
+            delete static_cast<CursorShapeDeviceState*>(wl_resource_get_user_data(r));
+        });
+}
+
+void WaylandBridge::cursorShapeManagerGetTabletToolV2(wl_client* /*client*/,
+                                                       wl_resource* /*manager*/,
+                                                       uint32_t /*id*/,
+                                                       wl_resource* /*tablet_tool*/) noexcept {
+    // Tablet tools are not implemented.
+}
+
+void WaylandBridge::cursorShapeDeviceDestroy(wl_client* /*client*/,
+                                              wl_resource* resource) noexcept {
+    wl_resource_destroy(resource);
+}
+
+void WaylandBridge::cursorShapeDeviceSetShape(wl_client* /*client*/, wl_resource* resource,
+                                               uint32_t /*serial*/, uint32_t shape) noexcept {
+    auto* ds = static_cast<CursorShapeDeviceState*>(wl_resource_get_user_data(resource));
+    if (!ds || !ds->bridge || !ds->bridge->ipc_connected_) return;
+
+    // Validate: protocol defines shape values 1..36.
+    if (shape < 1 || shape > 36) {
+        wl_resource_post_error(resource, WP_CURSOR_SHAPE_DEVICE_V1_ERROR_INVALID_SHAPE,
+                               "invalid cursor shape value %u", shape);
+        return;
+    }
+
+    shared::XBusMessage msg{};
+    std::strncpy(msg.service_name_, "com.freebsdx.Input", sizeof(msg.service_name_) - 1);
+    msg.opcode_ = 0x03; // set cursor shape
+    std::memcpy(msg.payload_, &shape, sizeof(shape));
+    (void)ds->bridge->xserver_client_->sendMessage(
+        {reinterpret_cast<const uint8_t*>(&msg), sizeof(msg)});
+}
+
+} // namespace fbx::xwayland
