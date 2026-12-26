@@ -1,5 +1,4 @@
 #include "xwayland-bridge/wayland_bridge.h"
-#include "xwayland-bridge/xwayland_manager.h"
 #include "shared/protocol.h"
 #include <iostream>
 #include <vector>
@@ -44,43 +43,13 @@ int main() {
     }
     std::cout << "[xwayland-bridge] Ready to accept standard Wayland applications.\n";
 
-    // Spawn Xwayland connected to the bridge's Wayland socket
-    fbx::xwayland::XwaylandManager xwl_mgr;
-    // Only on request: nothing here has been tried with it, and it costs a server.
-    if (std::getenv("FBX_XWAYLAND") && xwl_mgr.spawn(bridge->getSocketName())) {
-        std::cout << "[xwayland-bridge] Xwayland running on "
-                  << xwl_mgr.displayName() << "\n";
-        // Notify compositor of DISPLAY via XBus
-        if (bridge->ipcFd() >= 0) {
-            fbx::shared::XBusMessage xmsg{};
-            xmsg.magic_ = fbx::shared::XBUS_MAGIC;
-            std::strncpy(xmsg.service_name_, "com.freebsdx.XWayland",
-                         sizeof(xmsg.service_name_) - 1);
-            xmsg.opcode_ = static_cast<uint32_t>(fbx::shared::XWaylandOpcode::StatusChanged);
-            fbx::shared::XWaylandStatus st{};
-            st.running_ = 1;
-            st.pid_     = xwl_mgr.pid();
-            std::strncpy(st.display_, xwl_mgr.displayName().c_str(), sizeof(st.display_) - 1);
-            std::memcpy(xmsg.payload_, &st, sizeof(st));
-            const uint8_t* p = reinterpret_cast<const uint8_t*>(&xmsg);
-            // send() with MSG_EOR, not write(): the compositor socket is
-            // SOCK_SEQPACKET and needs an explicit end-of-record marker, or this
-            // message coalesces with adjacent ones (see IpcSocket::sendMessage).
-            // write() has no flags argument and so can never frame the record.
-            (void)send(bridge->ipcFd(), p, sizeof(xmsg), MSG_EOR);
-        }
-    }
-
     // fds[0] = Wayland event loop fd (incoming client requests)
     // fds[1] = IPC fd to freebsd-x compositor (SurfaceReady, input events)
-    // fds[2] = X11 WM socket fd (Xwayland rootless WM events)
-    std::array<pollfd, 3> fds{};
+    std::array<pollfd, 2> fds{};
     fds[0].fd     = bridge->getEventFd();
     fds[0].events = POLLIN;
     fds[1].fd     = bridge->ipcFd(); // (connected: checked above)
     fds[1].events = POLLIN;
-    fds[2].fd     = xwl_mgr.wmFd(); // -1 if Xwayland not running → poll ignores it
-    fds[2].events = POLLIN;
 
     std::vector<uint8_t> part;   // the first part of a message from the desktop whose rest hasn't come
     int part_fd = -1;             // (and the descriptor that came with it)
@@ -97,11 +66,6 @@ int main() {
             // Drain all pending Wayland client requests
             if (fds[0].revents & POLLIN) {
                 bridge->dispatch();
-            }
-
-            // Handle X11 WM events from Xwayland
-            if (fds[2].fd >= 0 && (fds[2].revents & POLLIN)) {
-                xwl_mgr.handleWmEvents();
             }
 
             // Drain all pending messages from the compositor

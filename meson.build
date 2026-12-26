@@ -25,7 +25,6 @@ src_files = [
   'src/bridge_surface.cc',
   'src/bridge_xdg_shell.cc',
   'src/clipboard.cc',
-  'src/xwayland_manager.cc',
   '../xserver/src/ipc_socket.cc',
   '../xserver/src/xbus_message_pool.cc',
 ]
