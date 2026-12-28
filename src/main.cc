@@ -55,7 +55,9 @@ int main() {
     int part_fd = -1;             // (and the descriptor that came with it)
     bool peer_marks = false;      // the desktop marks its messages' ends (MSG_EOR): one without is a part
     while (running) {
-        const int ret = poll(fds.data(), fds.size(), 100);
+        // (What comes wakes it at once. The second is for a signal to end it that came just
+        // before the wait; ten times a second, day and night, was for nothing.)
+        const int ret = poll(fds.data(), fds.size(), bridge->watchesIdle() ? 100 : 1000);
 
         if (ret < 0) {
             if (errno == EINTR) continue;

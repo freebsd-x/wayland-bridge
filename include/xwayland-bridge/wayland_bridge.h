@@ -49,6 +49,9 @@ public:
     [[nodiscard]] int getEventFd() const noexcept;
     [[nodiscard]] int ipcFd() const noexcept;
     void pollIdleNotifications(uint32_t now_ms) noexcept;
+    // An app asked to be told when no one has used the computer for a while: only then does
+    // time itself matter here.
+    [[nodiscard]] bool watchesIdle() const noexcept { return !idle_notifications_.empty(); }
     [[nodiscard]] const std::string& getSocketName() const noexcept { return socket_name_; }
 
     void dispatch() noexcept;
