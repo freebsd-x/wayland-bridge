@@ -416,8 +416,13 @@ private:
     // Translate an InputMessage from the xserver into Wayland pointer/keyboard events
     void handleInputMessage(const shared::InputMessage& msg) noexcept;
 
-    // Signal xserver to hide or show the hardware cursor
-    void signalCursorLock(bool locked) noexcept;
+    // The program that has locked the pointer (zwp_locked_pointer_v1) gets it held while its
+    // window is the one in use: asked of the desktop, which says how it is (pointerHeld).
+    void askToHold() noexcept;
+    void letGo() noexcept;
+    void pointerHeld(uint32_t surface, bool on) noexcept;
+    // How far the pointer was moved while it's held, or not.
+    void sendRelativeMotion(double dx, double dy) noexcept;
 
     // Send a surface's pending buffer to the xserver and release it to the client.
     // Used by both surfaceCommit and the sync-child drain in parent commit.
@@ -518,7 +523,8 @@ private:
     std::vector<wl_resource*> relative_pointer_resources_;
     // Active pointer lock resource (at most one at a time in practice)
     wl_resource* locked_pointer_resource_{nullptr};
-    bool         pointer_locked_{false};
+    bool         pointer_locked_{false};   // the desktop holds it, and the program was told
+    uint32_t     hold_asked_{0};           // the surface it was asked for
     // Cursor position tracked inside the bridge (updated from MouseMove InputMessages)
     float cursor_x_{960.0f};
     float cursor_y_{540.0f};
@@ -591,7 +597,7 @@ struct RelativePointerData {
 // User data for each zwp_locked_pointer_v1 resource.
 struct LockedPointerData {
     WaylandBridge* bridge{nullptr};
-    wl_resource*   surface{nullptr};
+    bool           persistent{false};      // locked again when its window is used again
 };
 
 // User data for each zwp_confined_pointer_v1 resource.

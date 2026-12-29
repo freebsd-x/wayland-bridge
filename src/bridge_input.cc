@@ -158,6 +158,7 @@ void WaylandBridge::focusKeyboard(wl_resource* surface) noexcept {
                 wl_keyboard_send_enter(kbd, ++keyboard_serial_, surface, &keys);
     wl_array_release(&keys);
     if (surface) sendTextInputEnter(surface);
+    askToHold();   // (the pointer, if it had locked it; the desktop has let go of it for the window before)
 }
 
 void WaylandBridge::seatGetKeyboard(wl_client* client, wl_resource* seat_res,
@@ -252,18 +253,7 @@ void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept
         const float dx = x - cursor_x_;
         const float dy = y - cursor_y_;
 
-        // Relative motion goes to registered relative-pointer resources.
-        if (!relative_pointer_resources_.empty()) {
-            uint64_t us = static_cast<uint64_t>(ts.tv_sec) * 1000000u +
-                          static_cast<uint64_t>(ts.tv_nsec) / 1000u;
-            uint32_t utime_hi = static_cast<uint32_t>(us >> 32);
-            uint32_t utime_lo = static_cast<uint32_t>(us);
-            wl_fixed_t fx = wl_fixed_from_double(dx);
-            wl_fixed_t fy = wl_fixed_from_double(dy);
-            for (wl_resource* rp : relative_pointer_resources_)
-                zwp_relative_pointer_v1_send_relative_motion(
-                    rp, utime_hi, utime_lo, fx, fy, fx, fy);
-        }
+        sendRelativeMotion(dx, dy);
 
         cursor_x_ = x;
         cursor_y_ = y;
@@ -278,6 +268,12 @@ void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept
                     wl_pointer_send_frame(ptr);
             }
         }
+        notifyActivity();
+    } else if (msg.type_ == InputEventType::PointerMotion) {
+        // Held: it stays where it is, and this is how far it was moved.
+        sendRelativeMotion(msg.value_a_, msg.value_b_);
+        for (wl_resource* ptr : pointer_resources_)
+            if (pointerOwner(ptr) && wl_resource_get_version(ptr) >= WL_POINTER_FRAME_SINCE_VERSION) wl_pointer_send_frame(ptr);
         notifyActivity();
     } else if (msg.type_ == InputEventType::MouseButton) {
         uint32_t button = static_cast<uint32_t>(msg.value_a_); // raw Linux BTN_* code
@@ -307,6 +303,7 @@ void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept
         if (state == 1 && pointer_surface_) {
             auto* st = static_cast<SurfaceState*>(wl_resource_get_user_data(pointer_surface_));
             if (st && st->xdg_toplevel) focusKeyboard(pointer_surface_);
+            askToHold();   // (let go of by Esc, it's held again by a click)
         }
 
         for (wl_resource* ptr : pointer_resources_) {
@@ -357,13 +354,55 @@ void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept
     wl_display_flush_clients(display_.get());
 }
 
-void WaylandBridge::signalCursorLock(bool locked) noexcept {
-    if (!ipc_connected_) return;
-    shared::XBusMessage msg{};
-    std::strncpy(msg.service_name_, "com.freebsdx.Input", sizeof(msg.service_name_) - 1);
-    msg.opcode_ = locked ? 0x01u : 0x02u;
-    std::span<const uint8_t> span(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
-    (void)xserver_client_->sendMessage(span);
+static void holdMessage(xserver::IpcSocket& to, uint32_t surface, bool on) noexcept {
+    shared::XBusMessage m{};
+    m.magic_ = shared::XBUS_MAGIC;
+    std::strncpy(m.service_name_, "com.freebsdx.Shell", sizeof(m.service_name_) - 1);
+    m.opcode_ = static_cast<uint32_t>(shared::ShellOpcode::PointerHold);
+    const shared::FullscreenRequest r{surface, on ? 1u : 0u};
+    std::memcpy(m.payload_, &r, sizeof(r));
+    (void)to.sendMessage({reinterpret_cast<const uint8_t*>(&m), sizeof(m)});
+}
+
+void WaylandBridge::askToHold() noexcept {
+    if (!ipc_connected_ || pointer_locked_ || !locked_pointer_resource_ || !keyboard_focus_surface_ ||
+        wl_resource_get_client(locked_pointer_resource_) != wl_resource_get_client(keyboard_focus_surface_)) return;
+    const auto* st = static_cast<const SurfaceState*>(wl_resource_get_user_data(keyboard_focus_surface_));
+    if (!st) return;
+    hold_asked_ = st->id;
+    holdMessage(*xserver_client_, hold_asked_, true);
+}
+
+void WaylandBridge::letGo() noexcept {
+    if (ipc_connected_ && hold_asked_) holdMessage(*xserver_client_, hold_asked_, false);
+    hold_asked_ = 0;
+    pointer_locked_ = false;
+}
+
+void WaylandBridge::pointerHeld(uint32_t surface, bool on) noexcept {
+    if (surface != hold_asked_ || on == pointer_locked_) return;
+    if (!locked_pointer_resource_) return;
+    pointer_locked_ = on;
+    if (on) {
+        zwp_locked_pointer_v1_send_locked(locked_pointer_resource_);
+    } else {
+        zwp_locked_pointer_v1_send_unlocked(locked_pointer_resource_);
+        const auto* d = static_cast<const LockedPointerData*>(wl_resource_get_user_data(locked_pointer_resource_));
+        if (d && !d->persistent) locked_pointer_resource_ = nullptr;   // (a lock for once: over)
+    }
+    wl_display_flush_clients(display_.get());
+}
+
+// To the program the pointer is with; every other one heard it as well.
+void WaylandBridge::sendRelativeMotion(double dx, double dy) noexcept {
+    if (relative_pointer_resources_.empty() || !pointer_surface_) return;
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint64_t us = static_cast<uint64_t>(ts.tv_sec) * 1000000u + static_cast<uint64_t>(ts.tv_nsec) / 1000u;
+    const wl_fixed_t fx = wl_fixed_from_double(dx), fy = wl_fixed_from_double(dy);
+    for (wl_resource* rp : relative_pointer_resources_)
+        if (wl_resource_get_client(rp) == wl_resource_get_client(pointer_surface_))
+            zwp_relative_pointer_v1_send_relative_motion(rp, static_cast<uint32_t>(us >> 32), static_cast<uint32_t>(us), fx, fy, fx, fy);
 }
 
 // ============================================================
@@ -424,32 +463,29 @@ void WaylandBridge::pointerConstraintsDestroy(wl_client*, wl_resource* res) noex
 
 void WaylandBridge::pointerConstraintsLockPointer(
         wl_client* client, wl_resource* constraints_res, uint32_t id,
-        wl_resource* surface_res, wl_resource* /*pointer_res*/,
-        wl_resource* /*region_res*/, uint32_t /*lifetime*/) noexcept {
+        wl_resource* /*surface_res*/, wl_resource* /*pointer_res*/,
+        wl_resource* /*region_res*/, uint32_t lifetime) noexcept {
     auto* self = static_cast<WaylandBridge*>(wl_resource_get_user_data(constraints_res));
 
     wl_resource* lp = wl_resource_create(
         client, &zwp_locked_pointer_v1_interface,
         wl_resource_get_version(constraints_res), id);
 
-    auto* ld = new LockedPointerData{self, surface_res};
+    auto* ld = new LockedPointerData{self, lifetime == ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT};
     wl_resource_set_implementation(lp, &locked_pointer_implementation, ld,
         [](wl_resource* r) {
             auto* d = static_cast<LockedPointerData*>(wl_resource_get_user_data(r));
             if (d && d->bridge && d->bridge->locked_pointer_resource_ == r) {
-                d->bridge->pointer_locked_ = false;
                 d->bridge->locked_pointer_resource_ = nullptr;
-                d->bridge->signalCursorLock(false);
-                zwp_locked_pointer_v1_send_unlocked(r);
+                d->bridge->letGo();
                 std::cout << "[xwayland-bridge] Pointer unlocked.\n";
             }
             delete d;
         });
 
+    if (self->pointer_locked_) self->letGo();                 // (another's, before it)
     self->locked_pointer_resource_ = lp;
-    self->pointer_locked_ = true;
-    self->signalCursorLock(true);
-    zwp_locked_pointer_v1_send_locked(lp);
+    self->askToHold();
     std::cout << "[xwayland-bridge] Pointer locked by client.\n";
 }
 

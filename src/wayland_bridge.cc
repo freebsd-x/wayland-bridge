@@ -336,6 +336,11 @@ void WaylandBridge::handleIpcMessage(const std::vector<uint8_t>& data, int fd) n
             if (fd >= 0) ::close(fd);
             if (sc.client_shm_fd >= 0) ::close(sc.client_shm_fd);
             pending_screencopy_.reset();
+        } else if (std::strcmp(xmsg->service_name_, "com.freebsdx.Shell") == 0 &&
+                   xmsg->opcode_ == static_cast<uint32_t>(shared::ShellOpcode::PointerHeld)) {
+            shared::FullscreenRequest r{};
+            std::memcpy(&r, xmsg->payload_, sizeof(r));
+            pointerHeld(r.surface_id_, r.on_ != 0);
         } else if (std::strcmp(xmsg->service_name_, "com.freebsdx.Clipboard") == 0) {
             clipboardMessage(*xmsg, fd);
         }
