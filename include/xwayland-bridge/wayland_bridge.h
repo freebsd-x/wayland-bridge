@@ -121,8 +121,19 @@ public:
     static void xdgToplevelSetTitle(wl_client*, wl_resource*, const char*) noexcept;
     static void xdgToplevelSetAppId(wl_client*, wl_resource*, const char*) noexcept;
 
-    static void xdgToplevelDestroy(wl_client* client, wl_resource* resource) noexcept;    static void xdgToplevelSetParent(wl_client*, wl_resource*, wl_resource*) noexcept;
+    static void xdgToplevelDestroy(wl_client* client, wl_resource* resource) noexcept;
+    static void xdgToplevelSetParent(wl_client*, wl_resource*, wl_resource*) noexcept;
     static void xdgToplevelResize(wl_client*, wl_resource*, wl_resource*, uint32_t, uint32_t) noexcept;
+    static void xdgToplevelMove(wl_client*, wl_resource*, wl_resource*, uint32_t) noexcept;
+    static void xdgToplevelSetMaximized(wl_client*, wl_resource*) noexcept;
+    static void xdgToplevelUnsetMaximized(wl_client*, wl_resource*) noexcept;
+    static void xdgToplevelSetFullscreen(wl_client*, wl_resource*, wl_resource*) noexcept;
+    static void xdgToplevelUnsetFullscreen(wl_client*, wl_resource*) noexcept;
+    static void xdgToplevelSetMinimized(wl_client*, wl_resource*) noexcept;
+    // What a window's program asks of the compositor, and who draws its frame.
+    static void ask(const SurfaceState* state, shared::WindowAsk what) noexcept;
+    static void askFullscreen(const SurfaceState* state, bool on) noexcept;
+    static void setOwnFrame(SurfaceState* state, bool own) noexcept;
 
     // --- xdg_positioner ---
     static void xdgWmBaseCreatePositioner(wl_client*, wl_resource*, uint32_t) noexcept;
@@ -665,6 +676,13 @@ struct SurfaceState {
     wl_resource* xdg_surface{nullptr};
     wl_resource* xdg_toplevel{nullptr};
     wl_resource* xdg_popup{nullptr};
+    wl_resource* decoration{nullptr};               // zxdg_toplevel_decoration_v1 (if any)
+    // Its program draws its own title bar and shadow, not the compositor.
+    bool own_frame{false};
+    bool drawn{false};                              // a frame of it was sent
+    // The size it was last asked to be, and how it is (kIsMaximized… of the protocol).
+    int32_t told_w{0}, told_h{0};
+    uint32_t is{0};
     wl_resource* layer_surface{nullptr};            // zwlr_layer_surface_v1 (mutually exclusive with xdg roles)
     wl_resource* dialog_res{nullptr};               // xdg_dialog_v1 attached to this toplevel (if any)
     wl_resource* fractional_scale_res{nullptr};     // wp_fractional_scale_v1 for this surface (if any)

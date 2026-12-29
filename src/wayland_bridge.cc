@@ -400,6 +400,8 @@ void WaylandBridge::handleIpcMessage(const std::vector<uint8_t>& data, int fd) n
                   << screen_width_ << "x" << screen_height_ << "\n";
     } else if (msg->status_ == shared::RenderMessageStatus::ConfigureRequest) {
         auto it = surface_resources_.find(msg->surface_id_);
+        if (it != surface_resources_.end() && (msg->stride_ & shared::kWindowIs))
+            static_cast<SurfaceState*>(wl_resource_get_user_data(it->second))->is = msg->stride_ & ~shared::kWindowIs;
         if (it != surface_resources_.end())
             sendConfigure(it->second,
                           static_cast<int32_t>(msg->width_),
@@ -431,8 +433,15 @@ void WaylandBridge::sendConfigure(wl_resource* surface_resource,
 
     struct wl_array states_arr;
     wl_array_init(&states_arr);
-    auto* activated = static_cast<uint32_t*>(wl_array_add(&states_arr, sizeof(uint32_t)));
-    *activated = XDG_TOPLEVEL_STATE_ACTIVATED;
+    const auto add = [&](uint32_t what) {
+        if (auto* at = static_cast<uint32_t*>(wl_array_add(&states_arr, sizeof(uint32_t)))) *at = what;
+    };
+    add(XDG_TOPLEVEL_STATE_ACTIVATED);
+    if (state->is & shared::kIsMaximized)  add(XDG_TOPLEVEL_STATE_MAXIMIZED);
+    if (state->is & shared::kIsFullscreen) add(XDG_TOPLEVEL_STATE_FULLSCREEN);
+    if (state->is & shared::kIsResizing)   add(XDG_TOPLEVEL_STATE_RESIZING);
+    state->told_w = w;
+    state->told_h = h;
 
     xdg_toplevel_send_configure(state->xdg_toplevel, w, h, &states_arr);
     wl_array_release(&states_arr);

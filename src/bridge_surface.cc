@@ -133,6 +133,7 @@ void WaylandBridge::createSurface(wl_client* client, wl_resource* resource,
                     }
                 }
                 // Its roles outlive it only in a client's mistake, but must not dangle.
+                if (st->decoration) wl_resource_set_user_data(st->decoration, nullptr);
                 if (st->xdg_popup)
                     if (auto* pop = static_cast<PopupState*>(wl_resource_get_user_data(st->xdg_popup)))
                         pop->surface_state = nullptr;
@@ -398,6 +399,11 @@ void WaylandBridge::applyCommit(SurfaceState* state, float sub_x, float sub_y) n
 
     if (br->ipc_connected_) {
         const auto [effective_w, effective_h] = shownSize(*state, *buf);
+        // A program that says nothing of who draws the title bar may draw its own (GTK's do):
+        // then its first frame has a shadow around the window. Two title bars otherwise.
+        if (state->xdg_toplevel && !std::exchange(state->drawn, true) && !state->decoration &&
+            state->geom_w > 0 && (state->geom_x > 0 || state->geom_y > 0))
+            setOwnFrame(state, true);
         if (!state->entered && !br->per_output_resources_.empty()) {
             state->entered = true;
             for (wl_resource* out : br->per_output_resources_[0])

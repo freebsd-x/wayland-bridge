@@ -13,7 +13,10 @@ static const struct xdg_wm_base_interface xdg_wm_base_implementation = {
 };
 
 static const struct xdg_surface_interface xdg_surface_implementation = {
-    .destroy             = [](wl_client*, wl_resource* r) { wl_resource_destroy(r); },
+    .destroy             = [](wl_client*, wl_resource* r) {
+        static_cast<SurfaceState*>(wl_resource_get_user_data(r))->xdg_surface = nullptr;
+        wl_resource_destroy(r);
+    },
     .get_toplevel        = WaylandBridge::xdgSurfaceGetToplevel,
     .get_popup           = WaylandBridge::xdgSurfaceGetPopup,
     .set_window_geometry = WaylandBridge::xdgSurfaceSetWindowGeometry,
@@ -26,15 +29,15 @@ static const struct xdg_toplevel_interface xdg_toplevel_implementation = {
     .set_title        = WaylandBridge::xdgToplevelSetTitle,
     .set_app_id       = WaylandBridge::xdgToplevelSetAppId,
     .show_window_menu = [](wl_client*, wl_resource*, wl_resource*, uint32_t, int32_t, int32_t) {},
-    .move             = [](wl_client*, wl_resource*, wl_resource*, uint32_t) {},
+    .move             = WaylandBridge::xdgToplevelMove,
     .resize           = WaylandBridge::xdgToplevelResize,
     .set_max_size     = [](wl_client*, wl_resource*, int32_t, int32_t) {},
     .set_min_size     = [](wl_client*, wl_resource*, int32_t, int32_t) {},
-    .set_maximized    = [](wl_client*, wl_resource*) {},
-    .unset_maximized  = [](wl_client*, wl_resource*) {},
-    .set_fullscreen   = [](wl_client*, wl_resource*, wl_resource*) {},
-    .unset_fullscreen = [](wl_client*, wl_resource*) {},
-    .set_minimized    = [](wl_client*, wl_resource*) {}
+    .set_maximized    = WaylandBridge::xdgToplevelSetMaximized,
+    .unset_maximized  = WaylandBridge::xdgToplevelUnsetMaximized,
+    .set_fullscreen   = WaylandBridge::xdgToplevelSetFullscreen,
+    .unset_fullscreen = WaylandBridge::xdgToplevelUnsetFullscreen,
+    .set_minimized    = WaylandBridge::xdgToplevelSetMinimized
 };
 
 static const struct xdg_positioner_interface positioner_implementation = {
@@ -135,7 +138,7 @@ void WaylandBridge::xdgSurfaceGetToplevel(wl_client* client, wl_resource* resour
             .status_     = shared::RenderMessageStatus::SurfaceCreated,
             .width_      = 0,
             .height_     = 0,
-            .stride_     = 0,
+            .stride_     = shared::kAsksSizes,
             .geom_x_     = static_cast<int32_t>(shared::kScales),   // told when the scale changes
         };
         (void)state->bridge->xserver_client_->sendMessage(
@@ -274,6 +277,38 @@ void WaylandBridge::xdgToplevelResize(wl_client* /*client*/, wl_resource* toplev
     (void)ss->bridge->xserver_client_->sendMessage(
         {reinterpret_cast<const uint8_t*>(&msg), sizeof(msg)});
 }
+
+// What a program asks of its own window. The compositor answers with the size it's to be
+// and how it is then (ConfigureRequest), or leaves it as it is.
+void WaylandBridge::ask(const SurfaceState* state, shared::WindowAsk what) noexcept {
+    if (!state || !state->bridge || !state->bridge->ipc_connected_) return;
+    shared::RenderMessage msg{};
+    msg.surface_id_ = state->id;
+    msg.status_     = shared::RenderMessageStatus::WindowAsked;
+    msg.stride_     = static_cast<uint32_t>(what);
+    (void)state->bridge->xserver_client_->sendMessage({reinterpret_cast<const uint8_t*>(&msg), sizeof(msg)});
+}
+
+void WaylandBridge::askFullscreen(const SurfaceState* state, bool on) noexcept {
+    if (!state || !state->bridge || !state->bridge->ipc_connected_) return;
+    shared::XBusMessage m{};
+    m.magic_ = shared::XBUS_MAGIC;
+    std::strncpy(m.service_name_, "com.freebsdx.Shell", sizeof(m.service_name_) - 1);
+    m.opcode_ = static_cast<uint32_t>(shared::ShellOpcode::Fullscreen);
+    const shared::FullscreenRequest r{state->id, on ? 1u : 0u};
+    std::memcpy(m.payload_, &r, sizeof(r));
+    (void)state->bridge->xserver_client_->sendMessage({reinterpret_cast<const uint8_t*>(&m), sizeof(m)});
+}
+
+static const SurfaceState* windowOf(wl_resource* toplevel) noexcept {
+    return static_cast<const SurfaceState*>(wl_resource_get_user_data(toplevel));
+}
+void WaylandBridge::xdgToplevelMove(wl_client*, wl_resource* t, wl_resource*, uint32_t) noexcept { ask(windowOf(t), shared::WindowAsk::Move); }
+void WaylandBridge::xdgToplevelSetMaximized(wl_client*, wl_resource* t) noexcept { ask(windowOf(t), shared::WindowAsk::Maximize); }
+void WaylandBridge::xdgToplevelUnsetMaximized(wl_client*, wl_resource* t) noexcept { ask(windowOf(t), shared::WindowAsk::Unmaximize); }
+void WaylandBridge::xdgToplevelSetMinimized(wl_client*, wl_resource* t) noexcept { ask(windowOf(t), shared::WindowAsk::Minimize); }
+void WaylandBridge::xdgToplevelSetFullscreen(wl_client*, wl_resource* t, wl_resource* /*output*/) noexcept { askFullscreen(windowOf(t), true); }
+void WaylandBridge::xdgToplevelUnsetFullscreen(wl_client*, wl_resource* t) noexcept { askFullscreen(windowOf(t), false); }
 
 // ============================================================
 // xdg_positioner
@@ -492,7 +527,9 @@ void WaylandBridge::xdgPopupReposition(wl_client* /*client*/, wl_resource* resou
 }
 
 void WaylandBridge::xdgToplevelDestroy(wl_client* /*client*/, wl_resource* resource) noexcept {
-    surfaceGone(static_cast<SurfaceState*>(wl_resource_get_user_data(resource)));
+    auto* state = static_cast<SurfaceState*>(wl_resource_get_user_data(resource));
+    surfaceGone(state);
+    if (state) state->xdg_toplevel = nullptr;
     wl_resource_destroy(resource);
 }
 
@@ -590,14 +627,18 @@ void WaylandBridge::decorationManagerDestroy(wl_client* /*client*/,
 void WaylandBridge::decorationManagerGetToplevelDecoration(wl_client* client,
                                                             wl_resource* manager_res,
                                                             uint32_t id,
-                                                            wl_resource* /*toplevel*/) noexcept {
+                                                            wl_resource* toplevel) noexcept {
     uint32_t ver = wl_resource_get_version(manager_res);
     wl_resource* deco = wl_resource_create(
         client, &zxdg_toplevel_decoration_v1_interface, ver, id);
-    wl_resource_set_implementation(deco, &toplevel_decoration_implementation,
-                                   wl_resource_get_user_data(manager_res), nullptr);
+    auto* state = static_cast<SurfaceState*>(wl_resource_get_user_data(toplevel));
+    // (Either can go first: a program that quits leaves the order to chance.)
+    wl_resource_set_implementation(deco, &toplevel_decoration_implementation, state, [](wl_resource* r) {
+        if (auto* st = static_cast<SurfaceState*>(wl_resource_get_user_data(r)); st && st->decoration == r) st->decoration = nullptr;
+    });
+    if (state) state->decoration = deco;
 
-    // Immediately advertise server-side decorations — the compositor owns all chrome
+    // Ours, until the program says it would rather draw its own.
     zxdg_toplevel_decoration_v1_send_configure(
         deco, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
 }
@@ -607,19 +648,31 @@ void WaylandBridge::toplevelDecorationDestroy(wl_client* /*client*/,
     wl_resource_destroy(resource);
 }
 
+// Who draws a window's frame: told to the compositor, and to the program, which draws (or
+// doesn't) from the xdg_surface.configure that follows.
+void WaylandBridge::setOwnFrame(SurfaceState* state, bool own) noexcept {
+    if (!state || !state->bridge) return;
+    if (state->own_frame != own) {
+        state->own_frame = own;
+        ask(state, own ? shared::WindowAsk::OwnFrame : shared::WindowAsk::OurFrame);
+    }
+    if (!state->decoration) return;
+    zxdg_toplevel_decoration_v1_send_configure(state->decoration,
+        own ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    state->bridge->sendConfigure(state->surface, state->told_w, state->told_h);
+}
+
 void WaylandBridge::toplevelDecorationSetMode(wl_client* /*client*/,
                                                wl_resource* resource,
-                                               uint32_t /*mode*/) noexcept {
-    // Client preference is ignored — always enforce server-side
-    zxdg_toplevel_decoration_v1_send_configure(
-        resource, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+                                               uint32_t mode) noexcept {
+    setOwnFrame(static_cast<SurfaceState*>(wl_resource_get_user_data(resource)),
+                mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
 }
 
 void WaylandBridge::toplevelDecorationUnsetMode(wl_client* /*client*/,
                                                  wl_resource* resource) noexcept {
-    // No preference stated — still server-side
-    zxdg_toplevel_decoration_v1_send_configure(
-        resource, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    // No preference stated: ours.
+    setOwnFrame(static_cast<SurfaceState*>(wl_resource_get_user_data(resource)), false);
 }
 
 // ============================================================
