@@ -21,6 +21,7 @@ WaylandBridge::~WaylandBridge() noexcept {
     copying_.reset();
     for (const Paste& p : pastes_) ::close(p.fd);
     if (keymap_fd_ >= 0) ::close(keymap_fd_);
+    if (keys_) xkb_state_unref(keys_);
     if (dmabuf_feedback_table_fd_ >= 0) ::close(dmabuf_feedback_table_fd_);
 }
 
@@ -28,15 +29,15 @@ WaylandBridge::~WaylandBridge() noexcept {
 // setupKeymap() — compile XKB keymap into anonymous shm
 // ============================================================
 
-std::expected<void, BridgeError> WaylandBridge::setupKeymap() noexcept {
+std::expected<void, BridgeError> WaylandBridge::setupKeymap(const char* layout, const char* variant) noexcept {
     xkb_context* ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     if (!ctx) return {}; // non-fatal — clients fall back to no-keymap
 
     const xkb_rule_names names{
         .rules   = "evdev",
         .model   = "pc105",
-        .layout  = "us",
-        .variant = nullptr,
+        .layout  = layout,
+        .variant = variant,
         .options = nullptr
     };
     xkb_keymap* keymap = xkb_keymap_new_from_names(ctx, &names,
@@ -52,6 +53,7 @@ std::expected<void, BridgeError> WaylandBridge::setupKeymap() noexcept {
             if (m != MAP_FAILED) {
                 std::memcpy(m, str, len);
                 munmap(m, len);
+                if (keymap_fd_ >= 0) ::close(keymap_fd_);
                 keymap_fd_   = fd;
                 keymap_size_ = len;
             } else {
@@ -66,6 +68,10 @@ std::expected<void, BridgeError> WaylandBridge::setupKeymap() noexcept {
     xkb_mod_ctrl_  = xkb_keymap_mod_get_index(keymap, XKB_MOD_NAME_CTRL);
     xkb_mod_alt_   = xkb_keymap_mod_get_index(keymap, XKB_MOD_NAME_ALT);
     xkb_mod_logo_  = xkb_keymap_mod_get_index(keymap, XKB_MOD_NAME_LOGO);
+
+    if (keys_) xkb_state_unref(keys_);
+    keys_   = xkb_state_new(keymap);                // (it keeps the keymap)
+    locked_ = 0;
 
     xkb_keymap_unref(keymap);
     xkb_context_unref(ctx);
@@ -270,6 +276,7 @@ std::expected<void, BridgeError> WaylandBridge::setupIpc() noexcept {
         std::strncpy(ask.service_name_, "com.freebsdx.Display", sizeof(ask.service_name_) - 1);
         ask.opcode_ = static_cast<uint32_t>(shared::DisplayOpcode::QueryOutputs);
         (void)xserver_client_->sendMessage({reinterpret_cast<const uint8_t*>(&ask), sizeof(ask)});
+        askKeyboard();
     } else {
         std::cerr << "[xwayland-bridge] Warning: compositor unavailable — offline mode.\n";
     }
@@ -341,6 +348,8 @@ void WaylandBridge::handleIpcMessage(const std::vector<uint8_t>& data, int fd) n
             shared::FullscreenRequest r{};
             std::memcpy(&r, xmsg->payload_, sizeof(r));
             pointerHeld(r.surface_id_, r.on_ != 0);
+        } else if (std::strcmp(xmsg->service_name_, "com.freebsdx.Keymap") == 0) {
+            keyboardIs(*xmsg);
         } else if (std::strcmp(xmsg->service_name_, "com.freebsdx.Clipboard") == 0) {
             clipboardMessage(*xmsg, fd);
         }

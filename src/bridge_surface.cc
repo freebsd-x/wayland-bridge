@@ -113,6 +113,7 @@ void WaylandBridge::createSurface(wl_client* client, wl_resource* resource,
             if (st->bridge) {
                 surfaceGone(st);    // a window or menu that's gone must leave the screen
                 st->bridge->surface_resources_.erase(st->id);
+                st->bridge->textInputSurfaceGone(res);
                 if (st->bridge->keyboard_focus_surface_ == res)
                     st->bridge->keyboard_focus_surface_ = nullptr;
                 if (st->bridge->pointer_surface_ == res)

@@ -155,20 +155,7 @@ void WaylandBridge::xdgSurfaceGetToplevel(wl_client* client, wl_resource* resour
 
             // Give this surface keyboard focus and notify any already-bound keyboards
             wl_resource* surf = it->second;
-            // Leave old focus first (text input)
-            if (state->bridge->keyboard_focus_surface_ &&
-                state->bridge->keyboard_focus_surface_ != surf)
-                state->bridge->sendTextInputLeave(state->bridge->keyboard_focus_surface_);
-            state->bridge->keyboard_focus_surface_ = surf;
-            struct wl_array keys; wl_array_init(&keys);
-            for (wl_resource* kbd : state->bridge->keyboard_resources_) {
-                if (wl_resource_get_client(kbd) == wl_resource_get_client(surf)) {
-                    wl_keyboard_send_enter(kbd, ++state->bridge->keyboard_serial_,
-                                          surf, &keys);
-                }
-            }
-            wl_array_release(&keys);
-            state->bridge->sendTextInputEnter(surf);
+            state->bridge->focusKeyboard(surf);
         }
     }
 }
@@ -201,7 +188,9 @@ void WaylandBridge::xdgToplevelSetTitle(wl_client* /*client*/, wl_resource* reso
     if (state->bridge && state->bridge->ipc_connected_ && state->id != 0) {
         shared::BridgeTitleMessage msg{};
         msg.surface_id_ = state->id;
-        std::strncpy(msg.title_, title, sizeof(msg.title_) - 1);
+        size_t n = ::strnlen(title, sizeof(msg.title_));                // (a long one: not through a letter)
+        if (n == sizeof(msg.title_)) for (--n; n && (static_cast<unsigned char>(title[n]) & 0xC0) == 0x80;) --n;
+        std::memcpy(msg.title_, title, n);
         std::span<const uint8_t> payload(
             reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
         (void)state->bridge->xserver_client_->sendMessage(payload);

@@ -1,5 +1,6 @@
 #include "xwayland-bridge/wayland_bridge.h"
 #include "shared/protocol.h"
+#include <cstdio>
 #include <iostream>
 #include <vector>
 #include <algorithm>
@@ -23,6 +24,7 @@ namespace {
 }
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);   // (into a log: each line as it comes)
     std::cout << "Starting xwayland-bridge...\n";
 
     std::signal(SIGINT,  handle_signal);

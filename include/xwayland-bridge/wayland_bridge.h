@@ -10,6 +10,9 @@
 #include <wayland-server.h>
 #include "xserver/ipc_socket.h"
 #include "shared/protocol.h"
+#include "shared/ime_text.h"
+
+struct xkb_state;   // xkbcommon
 
 namespace fbx::xwayland {
 
@@ -309,6 +312,14 @@ public:
     static void textInputSetCursorRectangle(wl_client*, wl_resource*, int32_t, int32_t, int32_t, int32_t) noexcept;
     static void textInputCommit(wl_client*, wl_resource*) noexcept;
 
+    // What the desktop's input method makes (Hangul, kana), to the field that's in use.
+    void imeText(const shared::InputMessage& msg) noexcept;
+    void imeQuestion(uint32_t number) noexcept;
+    void imeOn() noexcept;
+    void imeOff() noexcept;
+    [[nodiscard]] struct TextInputState* fieldInUse(wl_resource** which = nullptr) const noexcept;
+    void textInputSurfaceGone(wl_resource* surface) noexcept;
+
     // Send text_input enter/leave to all matching resources when keyboard focus changes
     void sendTextInputEnter(wl_resource* surface) noexcept;
     void sendTextInputLeave(wl_resource* surface) noexcept;
@@ -405,7 +416,12 @@ private:
     WaylandBridge() noexcept = default;
     [[nodiscard]] std::expected<void, BridgeError> init() noexcept;
     [[nodiscard]] std::expected<void, BridgeError> setupIpc() noexcept;
-    [[nodiscard]] std::expected<void, BridgeError> setupKeymap() noexcept;
+    [[nodiscard]] std::expected<void, BridgeError> setupKeymap(const char* layout = "us", const char* variant = "") noexcept;
+    void askKeyboard() noexcept;                               // how the desktop's is set
+    void keyboardIs(const shared::XBusMessage& answer) noexcept;
+    void sendKeymap(wl_resource* keyboard) const noexcept;
+    void sendModifiers(wl_resource* keyboard, uint32_t depressed) noexcept;
+    [[nodiscard]] uint32_t modifiersOf(const shared::InputMessage& key) noexcept;   // and which locks are on
 
     // Send toplevel+surface configure events using current screen dimensions
     void sendConfigure(wl_resource* surface_resource, int32_t w, int32_t h) noexcept;
@@ -543,6 +559,15 @@ private:
     // XKB keymap fd (written to shm; shared read-only with clients)
     int keymap_fd_{-1};
     size_t keymap_size_{0};
+    std::string layout_ = "us", variant_;
+    ::xkb_state* keys_{nullptr};          // to look characters up in; its own state means nothing
+    uint32_t locked_{0};                       // Caps Lock and Num Lock, as XKB's masks
+    uint32_t repeat_rate_{25}, repeat_delay_{400};   // a second; ms
+    bool alt_gr_{false};
+    std::vector<uint32_t> pressed_;            // the keys the program in use was told are down
+    shared::ImeText ime_text_;
+    bool ime_on_{false};
+
     // Cached XKB modifier indices (populated in setupKeymap)
     uint32_t xkb_mod_shift_{0};
     uint32_t xkb_mod_ctrl_{2};
@@ -744,6 +769,14 @@ struct TextInputState {
     uint32_t       serial{0};                // counts commit() calls — used as done() serial
     bool           pending_enabled{false};   // double-buffered: set by enable/disable, applied on commit
     bool           enabled{false};           // current committed state
+    bool           asked{false};             // enable since the last commit: a field, maybe another
+    struct Field {
+        bool        secret{false};           // a password: no input method
+        std::string around;                  // the text about the caret, and where that and the selection's other end are
+        int32_t     caret{0}, anchor{0};
+        int32_t     x{0}, y{0}, height{0};   // the caret, on the surface
+    } pending, field;
+    std::string    composing;                // shown, not typed yet
 };
 
 // User data for each wl_subsurface resource.

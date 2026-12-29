@@ -155,10 +155,107 @@ void WaylandBridge::focusKeyboard(wl_resource* surface) noexcept {
     if (surface)
         for (wl_resource* kbd : keyboard_resources_)
             if (wl_resource_get_client(kbd) == wl_resource_get_client(surface))
+            {
                 wl_keyboard_send_enter(kbd, ++keyboard_serial_, surface, &keys);
+                sendModifiers(kbd, 0);
+            }
     wl_array_release(&keys);
+    pressed_.clear();
+    alt_gr_ = false;
     if (surface) sendTextInputEnter(surface);
     askToHold();   // (the pointer, if it had locked it; the desktop has let go of it for the window before)
+}
+
+static shared::XBusMessage asking(const char* service, uint32_t opcode) noexcept {
+    shared::XBusMessage m{};
+    m.magic_ = shared::XBUS_MAGIC;
+    std::strncpy(m.service_name_, service, sizeof(m.service_name_) - 1);
+    m.opcode_ = opcode;
+    return m;
+}
+static void tell(xserver::IpcSocket& to, const shared::XBusMessage& m) noexcept {
+    (void)to.sendMessage({reinterpret_cast<const uint8_t*>(&m), sizeof(m)});
+}
+
+void WaylandBridge::askKeyboard() noexcept {
+    if (!ipc_connected_) return;
+    tell(*xserver_client_, asking("com.freebsdx.Keymap", static_cast<uint32_t>(shared::KeymapOpcode::GetLayout)));
+    tell(*xserver_client_, asking("com.freebsdx.Keymap", static_cast<uint32_t>(shared::KeymapOpcode::GetRepeat)));
+}
+
+void WaylandBridge::keyboardIs(const shared::XBusMessage& answer) noexcept {
+    const auto op = static_cast<shared::KeymapOpcode>(answer.opcode_);
+    if (op == shared::KeymapOpcode::GetRepeat) {
+        shared::KeyRepeatState r{};
+        std::memcpy(&r, answer.payload_, sizeof(r));
+        if (!r.interval_ms_) return;
+        const uint32_t rate = std::max(1u, 1000u / r.interval_ms_);
+        if (rate == repeat_rate_ && r.delay_ms_ == repeat_delay_) return;
+        repeat_rate_ = rate; repeat_delay_ = r.delay_ms_;
+        for (wl_resource* kbd : keyboard_resources_)
+            if (wl_resource_get_version(kbd) >= 4) wl_keyboard_send_repeat_info(kbd, static_cast<int32_t>(rate), static_cast<int32_t>(repeat_delay_));
+    } else if (op == shared::KeymapOpcode::GetLayout || op == shared::KeymapOpcode::LayoutChanged) {
+        shared::KeymapRequest k{};
+        std::memcpy(&k, answer.payload_, sizeof(k));
+        k.layout_[sizeof(k.layout_) - 1] = k.variant_[sizeof(k.variant_) - 1] = '\0';
+        if (!k.layout_[0] || (layout_ == k.layout_ && variant_ == k.variant_)) return;
+        layout_ = k.layout_; variant_ = k.variant_;
+        (void)setupKeymap(layout_.c_str(), variant_.c_str());
+        for (wl_resource* kbd : keyboard_resources_) sendKeymap(kbd);
+    } else {
+        return;
+    }
+    wl_display_flush_clients(display_.get());
+}
+
+// (Or none at all, if there's none to give.)
+void WaylandBridge::sendKeymap(wl_resource* kbd) const noexcept {
+    if (keymap_fd_ >= 0) {
+        wl_keyboard_send_keymap(kbd, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, keymap_fd_, static_cast<uint32_t>(keymap_size_));
+        return;
+    }
+    const int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    wl_keyboard_send_keymap(kbd, WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP, devnull, 0);
+    if (devnull >= 0) close(devnull);
+}
+
+void WaylandBridge::sendModifiers(wl_resource* kbd, uint32_t depressed) noexcept {
+    wl_keyboard_send_modifiers(kbd, ++keyboard_serial_, depressed, 0, locked_, 0);
+}
+
+// The desktop tells which of Shift, Ctrl, Alt and Super are down, and the character. Whether
+// Caps Lock or Num Lock is on shows in the character: a key typed while another window was
+// in use may have changed them.
+uint32_t WaylandBridge::modifiersOf(const shared::InputMessage& key) noexcept {
+    constexpr int32_t kAltGr = 100;
+    const bool press = key.value_b_ != 0;
+    if (key.value_a_ == kAltGr) alt_gr_ = press;
+    uint32_t mods = 0, third = 0;
+    if (alt_gr_ && keys_) {
+        xkb_state_update_mask(keys_, 0, 0, 0, 0, 0, 0);
+        if (xkb_state_key_get_one_sym(keys_, kAltGr + 8) == XKB_KEY_ISO_Level3_Shift)
+            if (const auto i = xkb_keymap_mod_get_index(xkb_state_get_keymap(keys_), "Mod5"); i != XKB_MOD_INVALID) third = 1u << i;
+    }
+    if (key.modifiers_ & 1) mods |= 1u << xkb_mod_shift_;
+    if (key.modifiers_ & 2) mods |= 1u << xkb_mod_ctrl_;
+    if (key.modifiers_ & 4) mods |= third ? third : 1u << xkb_mod_alt_;   // (AltGr, where it's for more characters)
+    if (key.modifiers_ & 8) mods |= 1u << xkb_mod_logo_;
+
+    if (press && key.char_value_ >= 0x20 && keys_ && !(key.modifiers_ & (2u | 8u)) && (third || !(key.modifiers_ & 4u))) {
+        const auto types = [&](uint32_t locked) {
+            xkb_state_update_mask(keys_, mods, 0, locked, 0, 0, 0);
+            return xkb_state_key_get_utf32(keys_, static_cast<uint32_t>(key.value_a_) + 8) == static_cast<uint32_t>(key.char_value_);
+        };
+        const auto bit = [&](const char* name) {
+            const auto i = xkb_keymap_mod_get_index(xkb_state_get_keymap(keys_), name);
+            return i == XKB_MOD_INVALID ? 0u : 1u << i;
+        };
+        const uint32_t caps = bit(XKB_MOD_NAME_CAPS), num = bit(XKB_MOD_NAME_NUM);
+        if (!types(locked_))
+            for (const uint32_t other : {locked_ ^ caps, locked_ ^ num, locked_ ^ caps ^ num})
+                if (types(other)) { locked_ = other; break; }
+    }
+    return mods;
 }
 
 void WaylandBridge::seatGetKeyboard(wl_client* client, wl_resource* seat_res,
@@ -176,20 +273,9 @@ void WaylandBridge::seatGetKeyboard(wl_client* client, wl_resource* seat_res,
         });
     self->keyboard_resources_.push_back(kbd);
 
-    // Send the XKB keymap (or a null keymap if setup failed)
-    if (self->keymap_fd_ >= 0) {
-        wl_keyboard_send_keymap(kbd, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1,
-                                self->keymap_fd_,
-                                static_cast<uint32_t>(self->keymap_size_));
-    } else {
-        int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
-        wl_keyboard_send_keymap(kbd, WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP, devnull, 0);
-        if (devnull >= 0) close(devnull);
-    }
-
-    // key-repeat rate and delay (v4+): 25 keys/sec, 400 ms initial delay
-    if (ver >= 4)
-        wl_keyboard_send_repeat_info(kbd, 25, 400);
+    self->sendKeymap(kbd);
+    if (ver >= 4) wl_keyboard_send_repeat_info(kbd, static_cast<int32_t>(self->repeat_rate_), static_cast<int32_t>(self->repeat_delay_));
+    self->askKeyboard();                       // (a change of the repeat isn't told: asked again for each program)
 
     // Send enter for the currently focused surface (if it belongs to this client)
     if (self->keyboard_focus_surface_ &&
@@ -198,6 +284,7 @@ void WaylandBridge::seatGetKeyboard(wl_client* client, wl_resource* seat_res,
         wl_keyboard_send_enter(kbd, ++self->keyboard_serial_,
                                self->keyboard_focus_surface_, &keys);
         wl_array_release(&keys);
+        self->sendModifiers(kbd, 0);
     }
 
     std::cout << "[xwayland-bridge] Client bound wl_keyboard (v" << ver << ").\n";
@@ -324,31 +411,41 @@ void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept
                     wl_pointer_send_frame(ptr);
             }
         }
+    } else if (msg.type_ == InputEventType::ImePreedit || msg.type_ == InputEventType::ImeCommit) {
+        imeText(msg);
+    } else if (msg.type_ == InputEventType::ImeQuery) {
+        imeQuestion(static_cast<uint32_t>(msg.value_a_));
     } else if (msg.type_ == InputEventType::KeyPress && !keyboard_resources_.empty()) {
         uint32_t keycode   = static_cast<uint32_t>(msg.value_a_);
         uint32_t key_state = static_cast<uint32_t>(msg.value_b_); // 1=pressed, 0=released
 
-        // Map our modifier bitmask to XKB modifier indices
-        uint32_t mods_depressed = 0;
-        if (msg.modifiers_ & 1) mods_depressed |= (1u << xkb_mod_shift_);
-        if (msg.modifiers_ & 2) mods_depressed |= (1u << xkb_mod_ctrl_);
-        if (msg.modifiers_ & 4) mods_depressed |= (1u << xkb_mod_alt_);
-        if (msg.modifiers_ & 8) mods_depressed |= (1u << xkb_mod_logo_);
+        const uint32_t mods_depressed = modifiersOf(msg);
+        // A key held down: the program types it again by itself (wl_keyboard.repeat_info),
+        // so the desktop's own repeats aren't passed on. But one whose press the input
+        // method took (Backspace, a syllable's last letter) is new to the program.
+        const auto down = std::ranges::find(pressed_, keycode);
+        if (key_state) {
+            if (down != pressed_.end()) return;
+            pressed_.push_back(keycode);
+        } else {
+            if (down == pressed_.end()) return;
+            pressed_.erase(down);
+        }
 
         // Keys go to the focused app only: anyone else hearing them is a keylogger.
         for (wl_resource* kbd : keyboard_resources_) {
             if (!keyboard_focus_surface_ ||
                 wl_resource_get_client(kbd) != wl_resource_get_client(keyboard_focus_surface_)) continue;
             // Modifiers first: they're what the key that follows is read with.
-            wl_keyboard_send_modifiers(kbd, ++keyboard_serial_,
-                mods_depressed, 0, 0, 0);
+            sendModifiers(kbd, mods_depressed);
             wl_keyboard_send_key(kbd, ++keyboard_serial_, time_ms, keycode,
                 key_state ? WL_KEYBOARD_KEY_STATE_PRESSED
                           : WL_KEYBOARD_KEY_STATE_RELEASED);
         }
         notifyActivity();
         // Plain typing is these key events: clients turn them into text with the keymap.
-        // Sending it through zwp_text_input_v3 as well typed every character twice.
+        // Sending it through zwp_text_input_v3 as well typed every character twice. (That's
+        // for what the input method makes: imeText.)
     }
 
     wl_display_flush_clients(display_.get());
@@ -558,6 +655,7 @@ void WaylandBridge::textInputManagerGetTextInput(wl_client* client, wl_resource*
             if (s && s->bridge) {
                 auto& v = s->bridge->text_input_resources_;
                 v.erase(std::remove(v.begin(), v.end(), res), v.end());
+                if (s->enabled) s->bridge->imeOff();
             }
             delete s;
         });
@@ -577,46 +675,146 @@ void WaylandBridge::textInputDestroy(wl_client* /*client*/,
     wl_resource_destroy(resource);
 }
 
-void WaylandBridge::textInputEnable(wl_client* /*client*/,
-                                     wl_resource* resource) noexcept {
-    auto* tis = static_cast<TextInputState*>(wl_resource_get_user_data(resource));
-    if (tis) tis->pending_enabled = true;
+// The desktop's input method and a program's text field: the program says a field is in use,
+// and the input method composes for it (text_input's preedit) and types what's finished.
+
+TextInputState* WaylandBridge::fieldInUse(wl_resource** which) const noexcept {
+    for (wl_resource* ti : text_input_resources_) {
+        auto* tis = static_cast<TextInputState*>(wl_resource_get_user_data(ti));
+        if (!tis || !tis->enabled || !tis->focused_surface || tis->focused_surface != keyboard_focus_surface_) continue;
+        if (which) *which = ti;
+        return tis;
+    }
+    return nullptr;
 }
 
-void WaylandBridge::textInputDisable(wl_client* /*client*/,
-                                      wl_resource* resource) noexcept {
-    auto* tis = static_cast<TextInputState*>(wl_resource_get_user_data(resource));
-    if (tis) tis->pending_enabled = false;
+void WaylandBridge::imeOn() noexcept {
+    if (!ipc_connected_) return;
+    ime_on_ = true;
+    tell(*xserver_client_, asking("com.freebsdx.IME", static_cast<uint32_t>(shared::IMEOpcode::Activate)));
 }
 
-void WaylandBridge::textInputSetSurroundingText(wl_client* /*client*/,
-                                                 wl_resource* /*resource*/,
-                                                 const char* /*text*/,
-                                                 int32_t /*cursor*/,
-                                                 int32_t /*anchor*/) noexcept {
-    // Stored for IME context — ignored without an IME daemon
+// (On once more first: that forgets what it was composing, which the program has by now.
+// It would type it here again, into the field that's next.)
+void WaylandBridge::imeOff() noexcept {
+    if (!ime_on_ || !ipc_connected_) return;
+    imeOn();
+    ime_on_ = false;
+    tell(*xserver_client_, asking("com.freebsdx.IME", static_cast<uint32_t>(shared::IMEOpcode::Deactivate)));
 }
 
-void WaylandBridge::textInputSetTextChangeCause(wl_client* /*client*/,
-                                                 wl_resource* /*resource*/,
-                                                 uint32_t /*cause*/) noexcept {}
+void WaylandBridge::imeText(const shared::InputMessage& msg) noexcept {
+    if (!ime_text_.take(msg)) return;
+    wl_resource* ti = nullptr;
+    auto* tis = fieldInUse(&ti);
+    if (!tis) return;
+    const std::string& text = ime_text_.text();
+    if (msg.type_ == shared::InputEventType::ImePreedit) {
+        if (text.empty() && tis->composing.empty()) return;
+        tis->composing = text;
+        const auto end = static_cast<int32_t>(text.size());
+        zwp_text_input_v3_send_preedit_string(ti, text.empty() ? nullptr : text.c_str(), end, end);
+    } else {
+        tis->composing.clear();                // (done without a preedit takes it away)
+        const auto& f = tis->field;
+        const auto caret = static_cast<std::size_t>(std::clamp<int32_t>(f.caret, 0, static_cast<int32_t>(f.around.size())));
+        if (const auto before = caret - ime_text_.replaceFrom(f.around, caret); before && f.caret == f.anchor)
+            zwp_text_input_v3_send_delete_surrounding_text(ti, static_cast<uint32_t>(before), 0);
+        zwp_text_input_v3_send_commit_string(ti, text.c_str());
+    }
+    zwp_text_input_v3_send_done(ti, tis->serial);
+    notifyActivity();
+}
 
-void WaylandBridge::textInputSetContentType(wl_client* /*client*/,
-                                             wl_resource* /*resource*/,
-                                             uint32_t /*hint*/,
-                                             uint32_t /*purpose*/) noexcept {}
+// For Hanja: what's selected or before the caret, and where that is in the window.
+void WaylandBridge::imeQuestion(uint32_t number) noexcept {
+    const auto* tis = fieldInUse();
+    if (!tis || !ipc_connected_) return;
+    const auto& f = tis->field;
+    const auto size = static_cast<int32_t>(f.around.size());
+    const int32_t a = std::clamp(std::min(f.caret, f.anchor), 0, size), b = std::clamp(std::max(f.caret, f.anchor), 0, size);
+    shared::IMEContext c{};
+    c.query_ = number;
+    c.selected_ = a != b ? 1u : 0u;
+    const auto from = static_cast<std::size_t>(a != b ? a : 0), to = static_cast<std::size_t>(b);
+    std::size_t begin = std::max(from, to - std::min(to, sizeof(c.text_)));
+    while (begin < to && (static_cast<unsigned char>(f.around[begin]) & 0xC0) == 0x80) ++begin;
+    c.bytes_ = static_cast<uint32_t>(to - begin);
+    std::memcpy(c.text_, f.around.data() + begin, to - begin);
+    const auto* st = static_cast<const SurfaceState*>(wl_resource_get_user_data(tis->focused_surface));
+    c.x_ = static_cast<float>(f.x - (st ? st->geom_x : 0));
+    c.y_ = static_cast<float>(f.y - (st ? st->geom_y : 0));
+    c.height_ = static_cast<float>(f.height);
+    auto m = asking("com.freebsdx.IME", static_cast<uint32_t>(shared::IMEOpcode::Context));
+    std::memcpy(m.payload_, &c, sizeof(c));
+    tell(*xserver_client_, m);
+}
 
-void WaylandBridge::textInputSetCursorRectangle(wl_client* /*client*/,
-                                                 wl_resource* /*resource*/,
-                                                 int32_t /*x*/, int32_t /*y*/,
-                                                 int32_t /*width*/, int32_t /*height*/) noexcept {}
+static TextInputState* inputOf(wl_resource* r) noexcept { return static_cast<TextInputState*>(wl_resource_get_user_data(r)); }
 
-void WaylandBridge::textInputCommit(wl_client* /*client*/,
-                                     wl_resource* resource) noexcept {
-    auto* tis = static_cast<TextInputState*>(wl_resource_get_user_data(resource));
+// (All of it counts from the next commit; enable begins afresh.)
+void WaylandBridge::textInputEnable(wl_client*, wl_resource* resource) noexcept {
+    auto* tis = inputOf(resource);
+    if (!tis) return;
+    tis->pending_enabled = tis->asked = true;
+    tis->pending = {};
+}
+
+void WaylandBridge::textInputDisable(wl_client*, wl_resource* resource) noexcept {
+    if (auto* tis = inputOf(resource)) tis->pending_enabled = tis->asked = false;
+}
+
+void WaylandBridge::textInputSetSurroundingText(wl_client*, wl_resource* resource, const char* text,
+                                                 int32_t cursor, int32_t anchor) noexcept {
+    auto* tis = inputOf(resource);
+    if (!tis) return;
+    tis->pending.around = text ? text : "";
+    tis->pending.caret  = cursor;
+    tis->pending.anchor = anchor;
+}
+
+void WaylandBridge::textInputSetTextChangeCause(wl_client*, wl_resource*, uint32_t /*cause*/) noexcept {}
+
+void WaylandBridge::textInputSetContentType(wl_client*, wl_resource* resource, uint32_t hint, uint32_t purpose) noexcept {
+    if (auto* tis = inputOf(resource))
+        tis->pending.secret = purpose == ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD || purpose == ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PIN ||
+                              (hint & (ZWP_TEXT_INPUT_V3_CONTENT_HINT_HIDDEN_TEXT | ZWP_TEXT_INPUT_V3_CONTENT_HINT_SENSITIVE_DATA)) != 0;
+}
+
+void WaylandBridge::textInputSetCursorRectangle(wl_client*, wl_resource* resource, int32_t x, int32_t y,
+                                                 int32_t /*width*/, int32_t height) noexcept {
+    auto* tis = inputOf(resource);
+    if (!tis) return;
+    tis->pending.x = x; tis->pending.y = y; tis->pending.height = height;
+}
+
+void WaylandBridge::textInputCommit(wl_client*, wl_resource* resource) noexcept {
+    auto* tis = inputOf(resource);
     if (!tis) return;
     ++tis->serial;
+    if (!tis->focused_surface) return;         // (none of it counts, by the protocol)
+    const bool was = tis->enabled && !tis->field.secret;
     tis->enabled = tis->pending_enabled;
+    tis->field   = tis->pending;
+    const bool on = tis->enabled && !tis->field.secret, afresh = std::exchange(tis->asked, false);
+    if (on && (!was || afresh)) {
+        tis->composing.clear();
+        tis->bridge->imeOn();
+    } else if (was && !on) {
+        tis->composing.clear();
+        tis->bridge->imeOff();
+    }
+}
+
+void WaylandBridge::textInputSurfaceGone(wl_resource* surface) noexcept {
+    for (wl_resource* ti : text_input_resources_) {
+        auto* tis = inputOf(ti);
+        if (!tis || tis->focused_surface != surface) continue;
+        if (tis->enabled) imeOff();
+        tis->focused_surface = nullptr;
+        tis->enabled = tis->pending_enabled = tis->asked = false;
+        tis->composing.clear();
+    }
 }
 
 void WaylandBridge::sendTextInputEnter(wl_resource* surface) noexcept {
@@ -637,9 +835,14 @@ void WaylandBridge::sendTextInputLeave(wl_resource* surface) noexcept {
         if (wl_resource_get_client(ti) != client) continue;
         auto* tis = static_cast<TextInputState*>(wl_resource_get_user_data(ti));
         if (tis) {
+            if (tis->enabled && !tis->composing.empty()) {   // the syllable that was being typed is typed
+                zwp_text_input_v3_send_commit_string(ti, tis->composing.c_str());
+                zwp_text_input_v3_send_done(ti, tis->serial);
+            }
+            if (tis->enabled) imeOff();
+            tis->composing.clear();
             tis->focused_surface = nullptr;
-            tis->enabled         = false;
-            tis->pending_enabled = false;
+            tis->enabled = tis->pending_enabled = tis->asked = false;
         }
         zwp_text_input_v3_send_leave(ti, surface);
     }
