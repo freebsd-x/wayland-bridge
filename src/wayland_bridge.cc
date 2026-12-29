@@ -406,6 +406,14 @@ void WaylandBridge::handleIpcMessage(const std::vector<uint8_t>& data, int fd) n
             sendConfigure(it->second,
                           static_cast<int32_t>(msg->width_),
                           static_cast<int32_t>(msg->height_));
+    } else if (msg->status_ == shared::RenderMessageStatus::WindowAt) {
+        if (auto it = surface_resources_.find(msg->surface_id_); it != surface_resources_.end()) {
+            auto* st = static_cast<SurfaceState*>(wl_resource_get_user_data(it->second));
+            st->at_x = static_cast<int32_t>(msg->damage_x_);
+            st->at_y = static_cast<int32_t>(msg->damage_y_);
+            st->room_x = msg->geom_x_; st->room_y = msg->geom_y_;
+            st->room_w = msg->geom_w_; st->room_h = msg->geom_h_;
+        }
     } else if (msg->status_ == shared::RenderMessageStatus::SurfaceClosed) {
         // The user closed the window: ask the app to, as Wayland does.
         auto it = surface_resources_.find(msg->surface_id_);

@@ -140,6 +140,7 @@ void WaylandBridge::setPointerSurface(wl_resource* surface) noexcept {
         });
 }
 
+// (Null: no window here has it.)
 void WaylandBridge::focusKeyboard(wl_resource* surface) noexcept {
     if (surface == keyboard_focus_surface_) return;
     struct wl_array keys;
@@ -151,11 +152,12 @@ void WaylandBridge::focusKeyboard(wl_resource* surface) noexcept {
                 wl_keyboard_send_leave(kbd, ++keyboard_serial_, old);
     }
     keyboard_focus_surface_ = surface;
-    for (wl_resource* kbd : keyboard_resources_)
-        if (wl_resource_get_client(kbd) == wl_resource_get_client(surface))
-            wl_keyboard_send_enter(kbd, ++keyboard_serial_, surface, &keys);
+    if (surface)
+        for (wl_resource* kbd : keyboard_resources_)
+            if (wl_resource_get_client(kbd) == wl_resource_get_client(surface))
+                wl_keyboard_send_enter(kbd, ++keyboard_serial_, surface, &keys);
     wl_array_release(&keys);
-    sendTextInputEnter(surface);
+    if (surface) sendTextInputEnter(surface);
 }
 
 void WaylandBridge::seatGetKeyboard(wl_client* client, wl_resource* seat_res,
@@ -232,6 +234,9 @@ void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept
     if (msg.type_ == InputEventType::PointerSurface) {
         auto it = surface_resources_.find(static_cast<uint32_t>(msg.value_a_));
         setPointerSurface(it == surface_resources_.end() ? nullptr : it->second);
+    } else if (msg.type_ == InputEventType::KeyboardSurface) {
+        auto it = surface_resources_.find(static_cast<uint32_t>(msg.value_a_));
+        focusKeyboard(it == surface_resources_.end() ? nullptr : it->second);
     } else if (msg.type_ == InputEventType::MouseMove) {
         // The compositor sends the position within what it shows of the surface, its
         // window geometry. A client's buffer can extend beyond that (Chromium draws its

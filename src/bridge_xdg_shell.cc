@@ -373,37 +373,75 @@ void WaylandBridge::positionerSetParentConfigure(wl_client* /*client*/,
                                                   wl_resource* /*resource*/,
                                                   uint32_t /*serial*/) noexcept {}
 
-// Compute popup position (relative to parent surface origin) from a positioner.
-static std::pair<int32_t, int32_t> resolvePopupPosition(const PositionerState& ps) noexcept {
-    // Anchor point within the anchor rectangle
-    int32_t ax = ps.anchor_x;
-    int32_t ay = ps.anchor_y;
-    switch (ps.anchor) {
-        case XDG_POSITIONER_ANCHOR_TOP:          ax += ps.anchor_w / 2; break;
-        case XDG_POSITIONER_ANCHOR_BOTTOM:       ax += ps.anchor_w / 2; ay += ps.anchor_h; break;
-        case XDG_POSITIONER_ANCHOR_LEFT:         ay += ps.anchor_h / 2; break;
-        case XDG_POSITIONER_ANCHOR_RIGHT:        ax += ps.anchor_w; ay += ps.anchor_h / 2; break;
-        case XDG_POSITIONER_ANCHOR_TOP_LEFT:     break;
-        case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT:  ay += ps.anchor_h; break;
-        case XDG_POSITIONER_ANCHOR_TOP_RIGHT:    ax += ps.anchor_w; break;
-        case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT: ax += ps.anchor_w; ay += ps.anchor_h; break;
-        default: ax += ps.anchor_w / 2; ay += ps.anchor_h / 2; break; // NONE → centre
+// Where a menu goes: at an anchor on a rectangle of its parent, and to which side of it.
+// Both are the protocol's enums; as -1, 0, 1 on each axis here.
+struct Sides { int x, y; };
+static Sides sidesOf(uint32_t e) noexcept {   // (anchors and gravities have the same values)
+    switch (e) {
+        case XDG_POSITIONER_ANCHOR_TOP:          return {0, -1};
+        case XDG_POSITIONER_ANCHOR_BOTTOM:       return {0, 1};
+        case XDG_POSITIONER_ANCHOR_LEFT:         return {-1, 0};
+        case XDG_POSITIONER_ANCHOR_RIGHT:        return {1, 0};
+        case XDG_POSITIONER_ANCHOR_TOP_LEFT:     return {-1, -1};
+        case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT:  return {-1, 1};
+        case XDG_POSITIONER_ANCHOR_TOP_RIGHT:    return {1, -1};
+        case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT: return {1, 1};
+        default:                                 return {0, 0};
     }
-    // Gravity: which direction the popup expands from the anchor point
-    int32_t px = ax + ps.offset_x;
-    int32_t py = ay + ps.offset_y;
-    switch (ps.gravity) {
-        case XDG_POSITIONER_GRAVITY_TOP:          px -= ps.width / 2; py -= ps.height; break;
-        case XDG_POSITIONER_GRAVITY_BOTTOM:       px -= ps.width / 2; break;
-        case XDG_POSITIONER_GRAVITY_LEFT:         px -= ps.width; py -= ps.height / 2; break;
-        case XDG_POSITIONER_GRAVITY_RIGHT:        py -= ps.height / 2; break;
-        case XDG_POSITIONER_GRAVITY_TOP_LEFT:     px -= ps.width; py -= ps.height; break;
-        case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT:  px -= ps.width; break;
-        case XDG_POSITIONER_GRAVITY_TOP_RIGHT:    py -= ps.height; break;
-        case XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT: break; // expands right+down from anchor
-        default: px -= ps.width / 2; py -= ps.height / 2; break; // NONE → centred
+}
+
+// One axis of that: from `lo` to `hi` there's room (empty: not known). A menu that runs out
+// of it goes to the other side, is moved, or is made shorter, as its program allows, in that
+// order (xdg_positioner.constraint_adjustment).
+struct Span { int32_t at, size; };
+static Span placed(int32_t rect, int32_t rect_size, int anchor, int gravity, int32_t offset, int32_t size,
+                   int32_t lo, int32_t hi, bool flip, bool slide, bool resize) noexcept {
+    const auto where = [&](int a, int g, int32_t off) {
+        const int32_t from = a < 0 ? rect : a > 0 ? rect + rect_size : rect + rect_size / 2;
+        return from + off - (g < 0 ? size : g > 0 ? 0 : size / 2);
+    };
+    const auto fits = [&](int32_t at) { return at >= lo && at + size <= hi; };
+    int32_t at = where(anchor, gravity, offset);
+    if (hi <= lo || fits(at)) return {at, size};
+    if (flip)
+        if (const int32_t other = where(-anchor, -gravity, -offset); fits(other)) return {other, size};
+    if (slide) at = std::max(lo, std::min(at, hi - size));   // (too big: its start shows)
+    if (resize && !fits(at)) {
+        const int32_t end = std::min(at + size, hi);
+        at = std::max(at, lo);
+        if (end - at >= 1) return {at, end - at};
     }
-    return {px, py};
+    return {at, size};
+}
+
+struct MenuPlace { int32_t x, y, w, h; };   // from the parent's content
+static MenuPlace resolvePopup(const PositionerState& ps, const SurfaceState* parent) noexcept {
+    // The parent's place on the screen: a window's, or a menu's in a window.
+    int32_t px = 0, py = 0;
+    int deep = 0;
+    while (parent && parent->xdg_popup && ++deep < 32) {
+        const auto* pop = static_cast<const PopupState*>(wl_resource_get_user_data(parent->xdg_popup));
+        if (!pop) { parent = nullptr; break; }
+        px += pop->x;
+        py += pop->y;
+        parent = pop->parent_state;
+    }
+    int32_t x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+    if (parent && parent->room_w > 0) {
+        px += parent->at_x;
+        py += parent->at_y;
+        x0 = parent->room_x - px; x1 = x0 + parent->room_w;
+        y0 = parent->room_y - py; y1 = y0 + parent->room_h;
+    }
+    const Sides a = sidesOf(ps.anchor), g = sidesOf(ps.gravity);
+    const uint32_t may = ps.constraint_adjustment;
+    const Span h = placed(ps.anchor_x, ps.anchor_w, a.x, g.x, ps.offset_x, ps.width, x0, x1,
+                          may & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X, may & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X,
+                          may & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X);
+    const Span v = placed(ps.anchor_y, ps.anchor_h, a.y, g.y, ps.offset_y, ps.height, y0, y1,
+                          may & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y, may & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y,
+                          may & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y);
+    return {h.at, v.at, h.size, v.size};
 }
 
 // ============================================================
@@ -420,17 +458,13 @@ void WaylandBridge::xdgSurfaceGetPopup(wl_client* client, wl_resource* resource,
 
     WaylandBridge* br = state->bridge;
 
-    // Resolve the popup's position relative to the parent surface.
-    auto [px, py] = resolvePopupPosition(*ps);
-    int32_t pw = ps->width;
-    int32_t ph = ps->height;
-
     // Find the parent's SurfaceState (needed for parent_id and position tracking).
     SurfaceState* parent_state = nullptr;
     if (parent_xdg_surface) {
         parent_state = static_cast<SurfaceState*>(
             wl_resource_get_user_data(parent_xdg_surface));
     }
+    const auto [px, py, pw, ph] = resolvePopup(*ps, parent_state);
 
     // Create xdg_popup resource.
     wl_resource* popup_res = wl_resource_create(client, &xdg_popup_interface, 1, id);
@@ -502,7 +536,7 @@ void WaylandBridge::xdgPopupReposition(wl_client* /*client*/, wl_resource* resou
     auto* ps  = static_cast<PositionerState*>(wl_resource_get_user_data(positioner_res));
     if (!pop || !ps || !pop->bridge || !pop->surface_state) return;
 
-    auto [px, py] = resolvePopupPosition(*ps);
+    const auto [px, py, pw, ph] = resolvePopup(*ps, pop->parent_state);
     pop->x = px;
     pop->y = py;
 
@@ -521,7 +555,7 @@ void WaylandBridge::xdgPopupReposition(wl_client* /*client*/, wl_resource* resou
 
     // Send xdg_popup.repositioned + new configure
     xdg_popup_send_repositioned(resource, token);
-    xdg_popup_send_configure(resource, px, py, ps->width, ps->height);
+    xdg_popup_send_configure(resource, px, py, pw, ph);
     xdg_surface_send_configure(
         pop->surface_state->xdg_surface, ++pop->bridge->configure_serial_);
 }
@@ -564,22 +598,13 @@ void WaylandBridge::activationGetToken(wl_client* client, wl_resource* act_res,
     wl_resource_set_implementation(tok, &activation_token_implementation, self, nullptr);
 }
 
-void WaylandBridge::activationActivate(wl_client* /*client*/, wl_resource* act_res,
+void WaylandBridge::activationActivate(wl_client* /*client*/, wl_resource* /*act_res*/,
                                         const char* /*token*/,
                                         wl_resource* surface_res) noexcept {
-    auto* self = static_cast<WaylandBridge*>(wl_resource_get_user_data(act_res));
     if (!surface_res) return;
 
-    // Transfer keyboard focus to the requested surface
-    self->keyboard_focus_surface_ = surface_res;
-    struct wl_array keys; wl_array_init(&keys);
-    for (wl_resource* kbd : self->keyboard_resources_) {
-        if (wl_resource_get_client(kbd) == wl_resource_get_client(surface_res))
-            wl_keyboard_send_enter(kbd, ++self->keyboard_serial_, surface_res, &keys);
-    }
-    wl_array_release(&keys);
-    wl_display_flush_clients(self->display_.get());
-    std::cout << "[xwayland-bridge] xdg_activation: focus transferred.\n";
+    // The compositor decides, and says so (KeyboardSurface).
+    ask(static_cast<const SurfaceState*>(wl_resource_get_user_data(surface_res)), shared::WindowAsk::Front);
 }
 
 void WaylandBridge::activationTokenSetSerial(wl_client* /*client*/, wl_resource* /*tok*/,

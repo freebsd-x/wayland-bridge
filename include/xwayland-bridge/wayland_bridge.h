@@ -682,6 +682,9 @@ struct SurfaceState {
     bool drawn{false};                              // a frame of it was sent
     // The size it was last asked to be, and how it is (kIsMaximized… of the protocol).
     int32_t told_w{0}, told_h{0};
+    // Where its content is on the screen, and what of that screen its menus have (WindowAt;
+    // room_w 0: not told yet).
+    int32_t at_x{0}, at_y{0}, room_x{0}, room_y{0}, room_w{0}, room_h{0};
     uint32_t is{0};
     wl_resource* layer_surface{nullptr};            // zwlr_layer_surface_v1 (mutually exclusive with xdg roles)
     wl_resource* dialog_res{nullptr};               // xdg_dialog_v1 attached to this toplevel (if any)

@@ -137,6 +137,11 @@ void WaylandBridge::createSurface(wl_client* client, wl_resource* resource,
                 if (st->xdg_popup)
                     if (auto* pop = static_cast<PopupState*>(wl_resource_get_user_data(st->xdg_popup)))
                         pop->surface_state = nullptr;
+                for (const auto& [id, other] : st->bridge->surface_resources_) {
+                    auto* o = static_cast<SurfaceState*>(wl_resource_get_user_data(other));
+                    auto* pop = o && o->xdg_popup ? static_cast<PopupState*>(wl_resource_get_user_data(o->xdg_popup)) : nullptr;
+                    if (pop && pop->parent_state == st) pop->parent_state = nullptr;
+                }
             }
             delete st;
         });
