@@ -42,7 +42,13 @@
 #include <utility>
 #include <xkbcommon/xkbcommon.h>
 
+#include <cctype>
+#include <cstdio>
+
 namespace fbx::xwayland {
+// Writes it all and closes it, on a thread of its own (clipboard.cc).
+void pourText(std::string text, int fd);
+
 
 // Every kind of buffer (shared memory, graphics memory, one pixel) answers the same way.
 extern const struct wl_buffer_interface buffer_implementation;

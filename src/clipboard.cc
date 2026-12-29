@@ -62,6 +62,8 @@ void pour(std::string head, int from, int to) {
 
 }  // namespace
 
+void pourText(std::string text, int fd) { pour(std::move(text), -1, fd); }
+
 struct WaylandBridge::Copying {
     WaylandBridge*   bridge;
     int              fd;

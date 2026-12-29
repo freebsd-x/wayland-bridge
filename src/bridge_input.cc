@@ -321,7 +321,18 @@ void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept
 
     if (msg.type_ == InputEventType::PointerSurface) {
         auto it = surface_resources_.find(static_cast<uint32_t>(msg.value_a_));
-        setPointerSurface(it == surface_resources_.end() ? nullptr : it->second);
+        wl_resource* on = it == surface_resources_.end() ? nullptr : it->second;
+        if (drag_) {
+            if (!drag_->over && on) {          // (the desktop's drag: said where before it was said on what)
+                const auto* st = static_cast<const SurfaceState*>(wl_resource_get_user_data(on));
+                cursor_x_ += static_cast<float>(st->geom_x);
+                cursor_y_ += static_cast<float>(st->geom_y);
+            }
+            drag_->over = on;
+            dragMoved();
+        } else {
+            setPointerSurface(on);
+        }
     } else if (msg.type_ == InputEventType::KeyboardSurface) {
         auto it = surface_resources_.find(static_cast<uint32_t>(msg.value_a_));
         focusKeyboard(it == surface_resources_.end() ? nullptr : it->second);
@@ -331,8 +342,8 @@ void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept
         // shadow there), and Wayland positions count from the buffer's corner.
         float x = static_cast<float>(msg.value_a_);
         float y = static_cast<float>(msg.value_b_);
-        if (pointer_surface_) {
-            if (auto* st = static_cast<SurfaceState*>(wl_resource_get_user_data(pointer_surface_))) {
+        if (wl_resource* on = drag_ ? drag_->over : pointer_surface_) {
+            if (auto* st = static_cast<SurfaceState*>(wl_resource_get_user_data(on))) {
                 x += static_cast<float>(st->geom_x);
                 y += static_cast<float>(st->geom_y);
             }
@@ -340,10 +351,14 @@ void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept
         const float dx = x - cursor_x_;
         const float dy = y - cursor_y_;
 
-        sendRelativeMotion(dx, dy);
-
         cursor_x_ = x;
         cursor_y_ = y;
+        if (drag_) {
+            dragMoved();
+            wl_display_flush_clients(display_.get());
+            return notifyActivity();
+        }
+        sendRelativeMotion(dx, dy);
         // Absolute wl_pointer.motion only when the pointer is not locked.
         if (!pointer_locked_) {
             wl_fixed_t ax = wl_fixed_from_double(cursor_x_);
@@ -365,6 +380,14 @@ void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept
     } else if (msg.type_ == InputEventType::MouseButton) {
         uint32_t button = static_cast<uint32_t>(msg.value_a_); // raw Linux BTN_* code
         uint32_t state  = static_cast<uint32_t>(msg.value_b_); // 1=pressed, 0=released
+
+        // (Each its own bit: a release that went elsewhere is made up for by the next.)
+        if (const uint32_t bit = 1u << (button & 31u); state) buttons_down_ |= bit; else buttons_down_ &= ~bit;
+        if (drag_ && drag_->client) {          // (its end; nothing of it is a click)
+            if (!buttons_down_) dragEnds(true);
+            wl_display_flush_clients(display_.get());
+            return;
+        }
 
         // A press outside the open popups dismisses them (innermost first): the grab
         // stack holds them outermost-first, so from the back. A press inside one is for
@@ -420,6 +443,11 @@ void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept
         uint32_t key_state = static_cast<uint32_t>(msg.value_b_); // 1=pressed, 0=released
 
         const uint32_t mods_depressed = modifiersOf(msg);
+        if (drag_ && drag_->client && keycode == 1) {         // Esc
+            if (key_state) dragEnds(false);
+            wl_display_flush_clients(display_.get());
+            return;
+        }
         // A key held down: the program types it again by itself (wl_keyboard.repeat_info),
         // so the desktop's own repeats aren't passed on. But one whose press the input
         // method took (Backspace, a syllable's last letter) is new to the program.
@@ -900,12 +928,14 @@ void WaylandBridge::cursorShapeDeviceSetShape(wl_client* /*client*/, wl_resource
         return;
     }
 
-    shared::XBusMessage msg{};
-    std::strncpy(msg.service_name_, "com.freebsdx.Input", sizeof(msg.service_name_) - 1);
-    msg.opcode_ = 0x03; // set cursor shape
+    if (!ds->bridge->drag_) ds->bridge->setCursorShape(shape);
+}
+
+void WaylandBridge::setCursorShape(uint32_t shape) noexcept {
+    if (!ipc_connected_) return;
+    auto msg = asking("com.freebsdx.Input", 0x03);
     std::memcpy(msg.payload_, &shape, sizeof(shape));
-    (void)ds->bridge->xserver_client_->sendMessage(
-        {reinterpret_cast<const uint8_t*>(&msg), sizeof(msg)});
+    tell(*xserver_client_, msg);
 }
 
 } // namespace fbx::xwayland

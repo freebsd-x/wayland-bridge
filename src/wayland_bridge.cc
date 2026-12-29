@@ -348,6 +348,9 @@ void WaylandBridge::handleIpcMessage(const std::vector<uint8_t>& data, int fd) n
             shared::FullscreenRequest r{};
             std::memcpy(&r, xmsg->payload_, sizeof(r));
             pointerHeld(r.surface_id_, r.on_ != 0);
+        } else if (std::strcmp(xmsg->service_name_, "com.freebsdx.DnD") == 0) {
+            desktopDrag(*xmsg);
+            if (fd >= 0) ::close(fd);          // (the file itself: for the apps that may not open it)
         } else if (std::strcmp(xmsg->service_name_, "com.freebsdx.Keymap") == 0) {
             keyboardIs(*xmsg);
         } else if (std::strcmp(xmsg->service_name_, "com.freebsdx.Clipboard") == 0) {

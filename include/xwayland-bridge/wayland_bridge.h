@@ -3,6 +3,7 @@
 #include <memory>
 #include <string>
 #include <expected>
+#include <optional>
 #include <system_error>
 #include <utility>
 #include <unordered_map>
@@ -428,6 +429,17 @@ private:
 
     // Build a wl_data_offer from current_selection_source_ and send it to device_res
     void sendSelectionTo(wl_resource* device_res) noexcept;
+    wl_resource* makeOffer(wl_resource* device, wl_resource* source, const std::vector<std::string>& mimes, bool drag) noexcept;
+
+    // Dragging (bridge_data_device.cc): a program's own drag, within its windows, or one of the
+    // desktop's over a window here. The pointer is the drag's till it ends.
+    void dragMoved() noexcept;                                 // it's at cursor_x_, cursor_y_ on drag_->over
+    void dragOnto(wl_resource* surface) noexcept;
+    void dragAgreed() noexcept;                                // what the target takes, and does with it
+    void dragEnds(bool drop) noexcept;
+    void dragForget(wl_resource* gone) noexcept;               // a surface, device, source or offer of it is destroyed
+    void desktopDrag(const shared::XBusMessage& msg) noexcept;
+    void setCursorShape(uint32_t shape) noexcept;
 
     // Translate an InputMessage from the xserver into Wayland pointer/keyboard events
     void handleInputMessage(const shared::InputMessage& msg) noexcept;
@@ -498,6 +510,22 @@ private:
     struct Paste { uint32_t id; int fd; };                // where what's asked for goes
     std::vector<Paste> pastes_;
     uint32_t next_paste_{1};
+    struct Drag {
+        wl_resource*  source = nullptr;    // the program's; none: the desktop's drag, or within one program
+        wl_client*    client = nullptr;    // whose drag it is; none: the desktop's
+        std::vector<std::string> mimes;    // the desktop's
+        wl_resource*  over = nullptr;      // the surface the pointer's on (maybe past its edge)
+        wl_resource*  onto = nullptr;      // the one that was told of the drag, by this device, with this offer
+        wl_resource*  device = nullptr;
+        wl_resource*  offer = nullptr;
+        bool          accepted = false;
+        uint32_t      action = 0, cursor = 0;
+        std::vector<std::pair<std::string, int>> asked;   // read before the drop: answered then
+    };
+    std::optional<Drag> drag_;
+    std::string desktop_dropped_;                         // what was dropped last, as it's to be read
+    uint32_t buttons_down_{0};
+
     struct Copying;                                       // what a client copied, being read
     std::shared_ptr<Copying> copying_;
     void clipboardMessage(const shared::XBusMessage& msg, int fd) noexcept;
@@ -635,6 +663,8 @@ struct ConfinedPointerData {
 struct DataSourceState {
     WaylandBridge*           bridge{nullptr};
     std::vector<std::string> mime_types;
+    uint32_t                 actions{0};     // wl_data_device_manager.dnd_action, what it can do
+    uint32_t                 action{0};      // what it was told will be done
 };
 
 // User data for each wl_data_offer resource.
@@ -642,6 +672,10 @@ struct DataOfferState {
     WaylandBridge* bridge{nullptr};
     wl_resource*   source_resource{nullptr}; // the wl_data_source this offer wraps; none: the desktop's
     bool           gone{false};              // it had one
+    bool           drag{false};              // a drag's
+    bool           dropped{false};           // and the target has it: finish is awaited
+    uint32_t       actions{0}, preferred{0}; // what the target does with it
+    std::string    data;                     // the desktop's, once dropped
 };
 
 // User data for each wp_presentation_feedback resource.
@@ -711,6 +745,7 @@ struct SurfaceState {
     // Its program draws its own title bar and shadow, not the compositor.
     bool own_frame{false};
     bool drawn{false};                              // a frame of it was sent
+    bool drag_icon{false};                          // shown with a drag: the pointer's shape says it here
     // The size it was last asked to be, and how it is (kIsMaximized… of the protocol).
     int32_t told_w{0}, told_h{0};
     // Where its content is on the screen, and what of that screen its menus have (WindowAt;

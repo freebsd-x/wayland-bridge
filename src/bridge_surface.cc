@@ -114,6 +114,7 @@ void WaylandBridge::createSurface(wl_client* client, wl_resource* resource,
                 surfaceGone(st);    // a window or menu that's gone must leave the screen
                 st->bridge->surface_resources_.erase(st->id);
                 st->bridge->textInputSurfaceGone(res);
+                st->bridge->dragForget(res);
                 if (st->bridge->keyboard_focus_surface_ == res)
                     st->bridge->keyboard_focus_surface_ = nullptr;
                 if (st->bridge->pointer_surface_ == res)
@@ -492,6 +493,16 @@ void WaylandBridge::surfaceCommit(wl_client* /*client*/, wl_resource* resource) 
     auto* state = static_cast<SurfaceState*>(wl_resource_get_user_data(resource));
     if (!state->bridge) return;
     WaylandBridge* br = state->bridge;
+
+    if (state->drag_icon) {                    // (not a window: nothing is shown of it, and it's told so)
+        if (state->attached_buffer_resource) wl_buffer_send_release(state->attached_buffer_resource);
+        watchPendingBuffer(state, nullptr);
+        state->pending_buffer = nullptr;
+        state->attached_buffer_resource = nullptr;
+        br->pending_frame_callbacks_.insert(br->pending_frame_callbacks_.end(), state->frame_callbacks.begin(), state->frame_callbacks.end());
+        state->frame_callbacks.clear();
+        return;
+    }
 
     // Sync subsurface: cache commit; apply only when parent commits.
     if (state->subsurface_resource) {
