@@ -1,6 +1,9 @@
 // The pointer, keyboard and touch: wl_seat, the compositor's input passed on, relative and locked
 // pointers, cursor shapes, and text input.
 
+#include "xserver/cursor_picture.h"
+#include <sys/mman.h>
+#include <unistd.h>
 #include "bridge_common.h"
 
 namespace fbx::xwayland {
@@ -919,12 +922,40 @@ void WaylandBridge::cursorShapeDeviceDestroy(wl_client* /*client*/,
 }
 
 // A pointer of the program's own: none at all is hidden (35, the desktop's own number for that).
-// A picture isn't shown: the arrow is, rather than what was there before.
+// Its picture may be drawn before this or after (surfaceCommit); the arrow till it is.
 void WaylandBridge::pointerSetCursor(wl_client* client, wl_resource* pointer, uint32_t /*serial*/,
-                                     wl_resource* surface, int32_t, int32_t) noexcept {
+                                     wl_resource* surface, int32_t hot_x, int32_t hot_y) noexcept {
     auto* self = static_cast<WaylandBridge*>(wl_resource_get_user_data(pointer));
     if (surface) static_cast<SurfaceState*>(wl_resource_get_user_data(surface))->no_window = true;
-    if (self && self->pointsAt(client)) self->setCursorShape(surface ? 1 : 35);
+    if (!self || !self->pointsAt(client)) return;
+    self->cursor_surface_ = surface;
+    self->cursor_hot_x_ = hot_x;
+    self->cursor_hot_y_ = hot_y;
+    if (surface) self->showOwnPointer();
+    else self->setCursorShape(35);
+}
+
+// The picture on cursor_surface_, at the size it's to be on the screen (cursor_picture.h).
+void WaylandBridge::showOwnPointer() noexcept {
+    if (!cursor_surface_ || !ipc_connected_ || !pointer_surface_ || !pointsAt(wl_resource_get_client(cursor_surface_))) return;
+    const auto& s = *static_cast<SurfaceState*>(wl_resource_get_user_data(cursor_surface_));
+    if (s.picture.empty()) { setCursorShape(1); return; }
+    const double w = s.viewport_dst_w > 0 ? s.viewport_dst_w : double(s.picture_w) / std::max(1, s.buffer_scale);
+    const double h = s.viewport_dst_h > 0 ? s.viewport_dst_h : double(s.picture_h) / std::max(1, s.buffer_scale);
+    const double scale = preferredScale() / 120.0;
+    const auto made = xserver::cursorpicture::fitted(s.picture.data(), s.picture_w, s.picture_h, s.picture_w, w * scale, h * scale,
+                                                     cursor_hot_x_ / w, cursor_hot_y_ / h);
+    const int fd = memfd_create("pointer", MFD_CLOEXEC);
+    if (fd < 0) return;
+    if (::pwrite(fd, made.pixels.data(), sizeof(made.pixels), 0) == static_cast<ssize_t>(sizeof(made.pixels))) {
+        auto msg = asking("com.freebsdx.Input", 0x03);
+        const uint32_t shape = xserver::cursorpicture::kOwnPicture;
+        std::memcpy(msg.payload_, &shape, sizeof(shape));
+        std::memcpy(msg.payload_ + 4, &made.hot_x, 4);
+        std::memcpy(msg.payload_ + 8, &made.hot_y, 4);
+        (void)xserver_client_->sendMessage({reinterpret_cast<const uint8_t*>(&msg), sizeof(msg)}, fd);
+    }
+    ::close(fd);
 }
 
 // (One that has lost the pointer, and hasn't heard yet, doesn't change another's.)
@@ -944,7 +975,9 @@ void WaylandBridge::cursorShapeDeviceSetShape(wl_client* client, wl_resource* re
         return;
     }
 
-    if (ds->bridge->pointsAt(client)) ds->bridge->setCursorShape(shape);
+    if (!ds->bridge->pointsAt(client)) return;
+    ds->bridge->cursor_surface_ = nullptr;
+    ds->bridge->setCursorShape(shape);
 }
 
 void WaylandBridge::setCursorShape(uint32_t shape) noexcept {

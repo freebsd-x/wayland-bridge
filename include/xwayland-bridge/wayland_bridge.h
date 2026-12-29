@@ -586,6 +586,11 @@ private:
     std::vector<wl_resource*> keyboard_resources_;
     // Surface that currently holds keyboard focus
     wl_resource* keyboard_focus_surface_{nullptr};
+    // The program's own pointer: the surface its picture is drawn on, and where it points.
+    wl_resource* cursor_surface_{nullptr};
+    int32_t cursor_hot_x_{0}, cursor_hot_y_{0};
+    void showOwnPointer() noexcept;
+    static void keepPicture(SurfaceState* state) noexcept;
     wl_resource* pointer_surface_{nullptr};   // the surface the compositor says the pointer is over
     void setPointerSurface(wl_resource* surface) noexcept;
     void focusKeyboard(wl_resource* surface) noexcept;
@@ -752,6 +757,8 @@ struct SurfaceState {
     // Its program draws its own title bar and shadow, not the compositor.
     bool own_frame{false};
     bool drawn{false};                              // a frame of it was sent
+    std::vector<uint32_t> picture{};                // of a pointer: the last drawn on it, ARGB
+    int32_t picture_w{0}, picture_h{0};
     bool no_window{false};                          // a pointer's picture, or a drag's: the pointer's shape says it here
     // The size it was last asked to be, and how it is (kIsMaximized… of the protocol).
     int32_t told_w{0}, told_h{0};

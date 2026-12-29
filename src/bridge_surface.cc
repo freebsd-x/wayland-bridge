@@ -117,6 +117,8 @@ void WaylandBridge::createSurface(wl_client* client, wl_resource* resource,
                 st->bridge->dragForget(res);
                 if (st->bridge->keyboard_focus_surface_ == res)
                     st->bridge->keyboard_focus_surface_ = nullptr;
+                if (st->bridge->cursor_surface_ == res)
+                    st->bridge->cursor_surface_ = nullptr;
                 if (st->bridge->pointer_surface_ == res)
                     st->bridge->pointer_surface_ = nullptr;
                 // Discard this surface's frame callbacks. Those already waiting for a
@@ -489,12 +491,39 @@ void WaylandBridge::applyCommit(SurfaceState* state, float sub_x, float sub_y) n
     state->attached_buffer_resource = nullptr;
 }
 
+// What's drawn on a surface that's no window may be, or become, a pointer's picture: kept, as
+// some draw it before they say so. (Bigger ones are a window's first frame.)
+void WaylandBridge::keepPicture(SurfaceState* state) noexcept {
+    if (state->xdg_surface || state->layer_surface || state->subsurface_resource) {
+        state->picture = {};
+        return;
+    }
+    const BufferState* buf = state->pending_buffer;
+    if (!buf) return;
+    state->picture.clear();
+    const int64_t w = buf->width, h = buf->height, stride = buf->stride, offset = buf->offset;
+    if (!buf->shm || w <= 0 || h <= 0 || w > 256 || h > 256 || stride < w * 4 || offset < 0 ||
+        (buf->format != WL_SHM_FORMAT_ARGB8888 && buf->format != WL_SHM_FORMAT_XRGB8888)) return;
+    std::vector<uint32_t> now(static_cast<size_t>(w * h));
+    for (int64_t y = 0; y < h; ++y) {
+        const auto row = static_cast<size_t>(w) * 4;
+        if (::pread(buf->fd, now.data() + y * w, row, offset + y * stride) != static_cast<ssize_t>(row)) return;
+    }
+    if (buf->format == WL_SHM_FORMAT_XRGB8888)
+        for (uint32_t& p : now) p |= 0xFF000000u;
+    state->picture = std::move(now);
+    state->picture_w = static_cast<int32_t>(w);
+    state->picture_h = static_cast<int32_t>(h);
+}
+
 void WaylandBridge::surfaceCommit(wl_client* /*client*/, wl_resource* resource) noexcept {
     auto* state = static_cast<SurfaceState*>(wl_resource_get_user_data(resource));
     if (!state->bridge) return;
     WaylandBridge* br = state->bridge;
 
-    if (state->no_window) {                    // (not a window: nothing is shown of it, and it's told so)
+    keepPicture(state);
+    if (state->no_window) {                    // (not a window: nothing is shown of it as one, and it's told so)
+        if (br->cursor_surface_ == resource && state->attached_buffer_resource) br->showOwnPointer();
         if (state->attached_buffer_resource) wl_buffer_send_release(state->attached_buffer_resource);
         watchPendingBuffer(state, nullptr);
         state->pending_buffer = nullptr;
