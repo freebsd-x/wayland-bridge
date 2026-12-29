@@ -3,6 +3,10 @@
 
 #include "bridge_common.h"
 
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+
 namespace fbx::xwayland {
 
 static const struct wl_data_offer_interface data_offer_implementation = {
@@ -143,6 +147,7 @@ void WaylandBridge::dragMoved() noexcept {
         const float x = cursor_x_ - static_cast<float>(st->geom_x), y = cursor_y_ - static_cast<float>(st->geom_y);
         if (x < 0 || y < 0 || (st->geom_w > 0 && x >= static_cast<float>(st->geom_w)) || (st->geom_h > 0 && y >= static_cast<float>(st->geom_h))) on = nullptr;
     }
+    if (!on && drag_->source && drag_->out == Drag::Out::No) dragLeaves();
     if (on != drag_->onto) dragOnto(on);
     else if (drag_->device)
         wl_data_device_send_motion(drag_->device, static_cast<uint32_t>(ts.tv_sec * 1000 + ts.tv_nsec / 1000000),
@@ -212,6 +217,8 @@ void WaylandBridge::dragEnds(bool drop) noexcept {
         wl_data_source_send_cancelled(source);
     }
     dragOnto(nullptr);
+    leaving_.reset();
+    if (drag_->out == Drag::Out::Handed) buttons_down_ = 0;   // (the desktop had the release)
     const bool ours = drag_->client != nullptr;
     wl_resource* over = drag_->over;
     drag_.reset();
@@ -244,7 +251,29 @@ void WaylandBridge::desktopDrag(const shared::XBusMessage& msg) noexcept {
     shared::DnDEvent e{};
     std::memcpy(&e, msg.payload_, sizeof(e));
     e.mime_type_[sizeof(e.mime_type_) - 1] = e.data_[sizeof(e.data_) - 1] = '\0';
-    if (drag_ && drag_->client) return;                       // (a program's own)
+    if (drag_ && drag_->client) {                             // (a program's own)
+        if (drag_->out != Drag::Out::Handed) return;
+        switch (op) {
+        case shared::DnDOpcode::DragEnter: {                  // back over one of the windows here
+            const auto* st = drag_->over ? static_cast<const SurfaceState*>(wl_resource_get_user_data(drag_->over)) : nullptr;
+            cursor_x_ = e.x_ + static_cast<float>(st ? st->geom_x : 0);
+            cursor_y_ = e.y_ + static_cast<float>(st ? st->geom_y : 0);
+            if (st) dragMoved();
+            break;
+        }
+        case shared::DnDOpcode::DragLeave:
+            drag_->over = nullptr;
+            dragOnto(nullptr);
+            break;
+        case shared::DnDOpcode::Drop: dragEnds(true); break;
+        // Dropped on another app, or nowhere. Which isn't known, so it's told of the second:
+        // told of the first, one that moves its text would take it away.
+        case shared::DnDOpcode::DragEnd: dragEnds(false); break;
+        default: break;
+        }
+        wl_display_flush_clients(display_.get());
+        return;
+    }
     if (drag_ && drag_->rests) {                              // (dropped already; another begins)
         if (op != shared::DnDOpcode::DragEnter) return;
         dragEnds(true);
@@ -325,6 +354,84 @@ void WaylandBridge::dropSoon() noexcept {
     o->data = desktop_dropped_;
     for (const auto& [mime, fd] : std::exchange(drag_->asked, {})) pourText(o->data, fd);
     wl_event_source_timer_update(drop_timer_, kRestMs);
+}
+
+// ── Out of its program's window ──────────────────────────────────────────────
+
+struct WaylandBridge::Leaving {
+    WaylandBridge*   bridge;
+    int              fd;
+    bool             address;
+    std::string      data;
+    wl_event_source* source = nullptr;
+    ~Leaving() {
+        if (source) wl_event_source_remove(source);
+        ::close(fd);
+    }
+};
+
+// The desktop's apps can have what is dragged as text: the text, or a link's address. Never as
+// files, whatever it's called: a page says what its drags are, and could name any file here.
+void WaylandBridge::dragLeaves() noexcept {
+    drag_->out = Drag::Out::Asked;                            // (once: it's the same the next time)
+    const auto* src = static_cast<const DataSourceState*>(wl_resource_get_user_data(drag_->source));
+    if (!src || !ipc_connected_) return;
+    const char* mime = nullptr;
+    for (const char* want : {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "text/uri-list"})
+        if (!mime && std::ranges::find(src->mime_types, want) != src->mime_types.end()) mime = want;
+    if (!mime) return;
+    int p[2];
+    if (::pipe2(p, O_CLOEXEC) != 0) return;
+    (void)::fcntl(p[0], F_SETFL, O_NONBLOCK);
+    wl_data_source_send_send(drag_->source, mime, p[1]);
+    ::close(p[1]);
+    leaving_ = std::shared_ptr<Leaving>(new Leaving{this, p[0], std::strcmp(mime, "text/uri-list") == 0, {}});
+    leaving_->source = wl_event_loop_add_fd(event_loop_, p[0], WL_EVENT_READABLE | WL_EVENT_HANGUP, [](int from, uint32_t, void* data) {
+        auto* l = static_cast<Leaving*>(data);
+        WaylandBridge* self = l->bridge;
+        char block[shared::kMostDragged + 1];
+        for (;;) {
+            const ssize_t n = ::read(from, block, sizeof(block));
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == EAGAIN) return 0;
+            if (n > 0) {
+                l->data.append(block, static_cast<size_t>(n));
+                if (l->data.size() <= shared::kMostDragged) continue;
+                l->data.clear();                              // (too long; cut short, it'd be something else)
+            }
+            std::string text = std::exchange(l->data, {});
+            if (l->address) {
+                text.resize(std::min(text.find_first_of("\r\n"), text.size()));
+                if (!text.starts_with("https://") && !text.starts_with("http://")) text.clear();
+            }
+            self->leaving_.reset();
+            if (n >= 0) self->dragHand(std::move(text));
+            return 0;
+        }
+    }, leaving_.get());
+    if (!leaving_->source) leaving_.reset();
+    wl_display_flush_clients(display_.get());
+}
+
+void WaylandBridge::dragHand(std::string text) noexcept {
+    if (!drag_ || !drag_->source || !buttons_down_ || text.empty() || text.find('\0') != std::string::npos) return;
+    shared::XBusMessage m{};
+    m.magic_ = shared::XBUS_MAGIC;
+    std::strncpy(m.service_name_, "com.freebsdx.DnD", sizeof(m.service_name_) - 1);
+    const auto send = [&](shared::DnDOpcode op, const auto& what) {
+        static_assert(sizeof(what) <= sizeof(m.payload_));
+        m.opcode_ = static_cast<uint32_t>(op);
+        std::memcpy(m.payload_, &what, sizeof(what));
+        (void)xserver_client_->sendMessage({reinterpret_cast<const uint8_t*>(&m), sizeof(m)});
+    };
+    shared::eachPart(text, [&](const shared::DnDPart& p) { send(shared::DnDOpcode::Part, p); });
+    // (Of no window: come back to its own, it's told of there too.)
+    shared::DnDStartRequest r{};
+    std::strncpy(r.mime_type_, "text/plain", sizeof(r.mime_type_) - 1);
+    send(shared::DnDOpcode::StartDrag, r);
+    dragOnto(nullptr);
+    drag_->over = nullptr;
+    drag_->out = Drag::Out::Handed;
 }
 
 void WaylandBridge::dataDeviceSetSelection(wl_client* /*client*/, wl_resource* dev_res,

@@ -525,10 +525,17 @@ private:
         std::vector<std::pair<std::string, int>> asked;   // read before the drop: answered then
         // Dropped, with what it is just told (dropSoon): the drop itself is said after `rests` more.
         int           rests = 0;
+        // A program's that left its window: `text` is what it says it is, being read, and then
+        // the desktop has the drag. Ours hear of it as of any other, and this stays its end.
+        enum class Out : uint8_t { No, Asked, Handed } out = Out::No;
         float         x = 0, y = 0;
     };
     wl_event_source* drop_timer_{nullptr};
     void dropSoon() noexcept;
+    struct Leaving;                                       // what is dragged out, being read
+    std::shared_ptr<Leaving> leaving_;
+    void dragLeaves() noexcept;
+    void dragHand(std::string text) noexcept;
     std::optional<Drag> drag_;
     std::string desktop_dropped_;                         // what was dropped last, as it's to be read
     std::string drop_parts_;                              // (of something long, before its Drop)
