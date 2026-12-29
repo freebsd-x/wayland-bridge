@@ -382,6 +382,7 @@ void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept
 
         // (Each its own bit: a release that went elsewhere is made up for by the next.)
         if (const uint32_t bit = 1u << (button & 31u); state) buttons_down_ |= bit; else buttons_down_ &= ~bit;
+        if (state && drag_ && drag_->rests) dragEnds(true);   // (the next click: the drop is first)
         if (drag_ && drag_->client) {          // (its end; nothing of it is a click)
             if (!buttons_down_) dragEnds(true);
             wl_display_flush_clients(display_.get());

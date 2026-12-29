@@ -133,7 +133,7 @@ void WaylandBridge::dataDeviceStartDrag(wl_client* client, wl_resource* dev, wl_
 }
 
 void WaylandBridge::dragMoved() noexcept {
-    if (!drag_) return;
+    if (!drag_ || drag_->rests) return;
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     // While the button's down the pointer is told as on the surface it was pressed on, past its edge too.
@@ -239,6 +239,10 @@ void WaylandBridge::desktopDrag(const shared::XBusMessage& msg) noexcept {
     std::memcpy(&e, msg.payload_, sizeof(e));
     e.mime_type_[sizeof(e.mime_type_) - 1] = e.data_[sizeof(e.data_) - 1] = '\0';
     if (drag_ && drag_->client) return;                       // (a program's own)
+    if (drag_ && drag_->rests) {                              // (dropped already; another begins)
+        if (op != shared::DnDOpcode::DragEnter) return;
+        dragEnds(true);
+    }
     if (op == shared::DnDOpcode::DragEnter) {
         if (!drag_) {
             setPointerSurface(nullptr);
@@ -276,9 +280,44 @@ void WaylandBridge::desktopDrag(const shared::XBusMessage& msg) noexcept {
             }
             desktop_dropped_ = std::move(list);
         }
-        dragEnds(true);
+        if (drag_->device && drag_->accepted && drag_->action && !drag_->asked.empty()) dropSoon();
+        else dragEnds(true);
     }
     wl_display_flush_clients(display_.get());
+}
+
+// A program that asked what it is when the drag came over it is told only now. Chromium, given
+// that and the drop at once, was done with the drop before it had read the answer, and the page
+// heard of nothing. So the drag rests there a quarter of a second, for it to read it and to ask
+// its page, which it does as the pointer moves.
+void WaylandBridge::dropSoon() noexcept {
+    constexpr int kRests = 5, kRestMs = 50;
+    if (!drop_timer_)
+        drop_timer_ = wl_event_loop_add_timer(event_loop_, [](void* data) {
+            auto* self = static_cast<WaylandBridge*>(data);
+            auto& d = self->drag_;
+            if (!d || !d->rests) return 0;
+            if (--d->rests == 0) {
+                self->dragEnds(true);
+            } else {
+                timespec ts{};
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                if (d->device) wl_data_device_send_motion(d->device, static_cast<uint32_t>(ts.tv_sec * 1000 + ts.tv_nsec / 1000000),
+                                                          wl_fixed_from_double(d->x), wl_fixed_from_double(d->y));
+                wl_event_source_timer_update(self->drop_timer_, kRestMs);
+            }
+            wl_display_flush_clients(self->display_.get());
+            return 0;
+        }, this);
+    if (!drop_timer_) return dragEnds(true);
+    drag_->rests = kRests;
+    drag_->x = cursor_x_;
+    drag_->y = cursor_y_;
+    auto* o = static_cast<DataOfferState*>(wl_resource_get_user_data(drag_->offer));
+    o->dropped = true;                                        // (asked again, it's answered at once)
+    o->data = desktop_dropped_;
+    for (const auto& [mime, fd] : std::exchange(drag_->asked, {})) pourText(o->data, fd);
+    wl_event_source_timer_update(drop_timer_, kRestMs);
 }
 
 void WaylandBridge::dataDeviceSetSelection(wl_client* /*client*/, wl_resource* dev_res,

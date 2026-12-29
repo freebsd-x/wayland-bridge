@@ -523,7 +523,12 @@ private:
         bool          accepted = false;
         uint32_t      action = 0, cursor = 0;
         std::vector<std::pair<std::string, int>> asked;   // read before the drop: answered then
+        // Dropped, with what it is just told (dropSoon): the drop itself is said after `rests` more.
+        int           rests = 0;
+        float         x = 0, y = 0;
     };
+    wl_event_source* drop_timer_{nullptr};
+    void dropSoon() noexcept;
     std::optional<Drag> drag_;
     std::string desktop_dropped_;                         // what was dropped last, as it's to be read
     uint32_t buttons_down_{0};
