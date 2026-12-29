@@ -423,12 +423,14 @@ void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept
                 wl_pointer_send_frame(ptr);
         }
     } else if (msg.type_ == InputEventType::MouseWheel && !pointer_resources_.empty()) {
-        const int32_t turned = msg.value_b_; // positive = scroll down; kWheelNotch a notch
+        // Positive: down, or to the right; kWheelNotch a notch.
+        const bool    across = msg.value_a_ != 0;
+        const int32_t turned = across ? msg.value_a_ : msg.value_b_;
         if (turned != 0) {
             for (wl_resource* ptr : pointer_resources_) {
                 if (!pointerOwner(ptr)) continue;
                 wl_pointer_send_axis(ptr, time_ms,
-                    WL_POINTER_AXIS_VERTICAL_SCROLL,
+                    across ? WL_POINTER_AXIS_HORIZONTAL_SCROLL : WL_POINTER_AXIS_VERTICAL_SCROLL,
                     wl_fixed_from_double(turned * 10.0 / shared::kWheelNotch));   // (10 a notch, as Wayland's own)
                 if (wl_resource_get_version(ptr) >= WL_POINTER_FRAME_SINCE_VERSION)
                     wl_pointer_send_frame(ptr);
