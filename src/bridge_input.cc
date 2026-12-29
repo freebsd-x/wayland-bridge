@@ -13,8 +13,7 @@ static const struct wl_seat_interface seat_implementation = {
 };
 
 static const struct wl_pointer_interface pointer_implementation = {
-    .set_cursor = [](wl_client*, wl_resource*, uint32_t, wl_resource*,
-                     int32_t, int32_t) noexcept {},
+    .set_cursor = WaylandBridge::pointerSetCursor,
     .release    = [](wl_client*, wl_resource* r) noexcept { wl_resource_destroy(r); }
 };
 
@@ -918,19 +917,33 @@ void WaylandBridge::cursorShapeDeviceDestroy(wl_client* /*client*/,
     wl_resource_destroy(resource);
 }
 
-void WaylandBridge::cursorShapeDeviceSetShape(wl_client* /*client*/, wl_resource* resource,
+// A pointer of the program's own: none at all is hidden (35, the desktop's own number for that).
+// A picture isn't shown: the arrow is, rather than what was there before.
+void WaylandBridge::pointerSetCursor(wl_client* client, wl_resource* pointer, uint32_t /*serial*/,
+                                     wl_resource* surface, int32_t, int32_t) noexcept {
+    auto* self = static_cast<WaylandBridge*>(wl_resource_get_user_data(pointer));
+    if (surface) static_cast<SurfaceState*>(wl_resource_get_user_data(surface))->no_window = true;
+    if (self && self->pointsAt(client)) self->setCursorShape(surface ? 1 : 35);
+}
+
+// (One that has lost the pointer, and hasn't heard yet, doesn't change another's.)
+bool WaylandBridge::pointsAt(wl_client* client) const noexcept {
+    return !drag_ && pointer_surface_ && wl_resource_get_client(pointer_surface_) == client;
+}
+
+void WaylandBridge::cursorShapeDeviceSetShape(wl_client* client, wl_resource* resource,
                                                uint32_t /*serial*/, uint32_t shape) noexcept {
     auto* ds = static_cast<CursorShapeDeviceState*>(wl_resource_get_user_data(resource));
     if (!ds || !ds->bridge || !ds->bridge->ipc_connected_) return;
 
-    // Validate: protocol defines shape values 1..36.
-    if (shape < 1 || shape > 36) {
+    // Validate: version 1 of the protocol defines shape values 1..34.
+    if (shape < 1 || shape > 34) {
         wl_resource_post_error(resource, WP_CURSOR_SHAPE_DEVICE_V1_ERROR_INVALID_SHAPE,
                                "invalid cursor shape value %u", shape);
         return;
     }
 
-    if (!ds->bridge->drag_) ds->bridge->setCursorShape(shape);
+    if (ds->bridge->pointsAt(client)) ds->bridge->setCursorShape(shape);
 }
 
 void WaylandBridge::setCursorShape(uint32_t shape) noexcept {

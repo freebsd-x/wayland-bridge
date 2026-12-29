@@ -118,7 +118,7 @@ static bool copes(wl_resource* r, int since) noexcept { return wl_resource_get_v
 void WaylandBridge::dataDeviceStartDrag(wl_client* client, wl_resource* dev, wl_resource* source,
                                          wl_resource* /*origin*/, wl_resource* icon, uint32_t /*serial*/) noexcept {
     auto* self = static_cast<WaylandBridge*>(wl_resource_get_user_data(dev));
-    if (icon) static_cast<SurfaceState*>(wl_resource_get_user_data(icon))->drag_icon = true;
+    if (icon) static_cast<SurfaceState*>(wl_resource_get_user_data(icon))->no_window = true;
     if (self->drag_ || !self->buttons_down_ || !self->pointer_surface_ || wl_resource_get_client(self->pointer_surface_) != client) {
         if (source) wl_data_source_send_cancelled(source);
         return;

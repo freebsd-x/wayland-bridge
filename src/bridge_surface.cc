@@ -494,7 +494,7 @@ void WaylandBridge::surfaceCommit(wl_client* /*client*/, wl_resource* resource) 
     if (!state->bridge) return;
     WaylandBridge* br = state->bridge;
 
-    if (state->drag_icon) {                    // (not a window: nothing is shown of it, and it's told so)
+    if (state->no_window) {                    // (not a window: nothing is shown of it, and it's told so)
         if (state->attached_buffer_resource) wl_buffer_send_release(state->attached_buffer_resource);
         watchPendingBuffer(state, nullptr);
         state->pending_buffer = nullptr;

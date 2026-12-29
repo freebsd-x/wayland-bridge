@@ -193,6 +193,7 @@ public:
     static void pointerConstraintsConfinePointer(wl_client*, wl_resource*, uint32_t,
                                                   wl_resource*, wl_resource*, wl_resource*, uint32_t) noexcept;
     static void lockedPointerDestroy(wl_client*, wl_resource*) noexcept;
+    static void pointerSetCursor(wl_client*, wl_resource*, uint32_t, wl_resource*, int32_t, int32_t) noexcept;
     static void lockedPointerSetCursorPositionHint(wl_client*, wl_resource*,
                                                     wl_fixed_t, wl_fixed_t) noexcept;
     static void lockedPointerSetRegion(wl_client*, wl_resource*, wl_resource*) noexcept;
@@ -440,6 +441,7 @@ private:
     void dragForget(wl_resource* gone) noexcept;               // a surface, device, source or offer of it is destroyed
     void desktopDrag(const shared::XBusMessage& msg) noexcept;
     void setCursorShape(uint32_t shape) noexcept;
+    [[nodiscard]] bool pointsAt(wl_client* client) const noexcept;
 
     // Translate an InputMessage from the xserver into Wayland pointer/keyboard events
     void handleInputMessage(const shared::InputMessage& msg) noexcept;
@@ -745,7 +747,7 @@ struct SurfaceState {
     // Its program draws its own title bar and shadow, not the compositor.
     bool own_frame{false};
     bool drawn{false};                              // a frame of it was sent
-    bool drag_icon{false};                          // shown with a drag: the pointer's shape says it here
+    bool no_window{false};                          // a pointer's picture, or a drag's: the pointer's shape says it here
     // The size it was last asked to be, and how it is (kIsMaximized… of the protocol).
     int32_t told_w{0}, told_h{0};
     // Where its content is on the screen, and what of that screen its menus have (WindowAt;
