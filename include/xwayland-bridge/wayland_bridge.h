@@ -531,6 +531,7 @@ private:
     void dropSoon() noexcept;
     std::optional<Drag> drag_;
     std::string desktop_dropped_;                         // what was dropped last, as it's to be read
+    std::string drop_parts_;                              // (of something long, before its Drop)
     uint32_t buttons_down_{0};
 
     struct Copying;                                       // what a client copied, being read

@@ -235,6 +235,12 @@ void WaylandBridge::dragForget(wl_resource* gone) noexcept {
 // it's on comes with it (PointerSurface). What it is, is only said when it's dropped.
 void WaylandBridge::desktopDrag(const shared::XBusMessage& msg) noexcept {
     const auto op = static_cast<shared::DnDOpcode>(msg.opcode_);
+    if (op == shared::DnDOpcode::Part) {
+        shared::DnDPart part{};
+        std::memcpy(&part, msg.payload_, sizeof(part));
+        shared::joinPart(drop_parts_, part);
+        return;
+    }
     shared::DnDEvent e{};
     std::memcpy(&e, msg.payload_, sizeof(e));
     e.mime_type_[sizeof(e.mime_type_) - 1] = e.data_[sizeof(e.data_) - 1] = '\0';
@@ -264,6 +270,7 @@ void WaylandBridge::desktopDrag(const shared::XBusMessage& msg) noexcept {
         dragEnds(false);
     } else if (op == shared::DnDOpcode::Drop) {
         desktop_dropped_ = e.data_;
+        if (desktop_dropped_.empty()) desktop_dropped_ = std::exchange(drop_parts_, {});
         if (drag_->mimes.front() == "text/uri-list") {        // (paths here, addresses there)
             std::string list;
             for (std::size_t at = 0; at < desktop_dropped_.size();) {
