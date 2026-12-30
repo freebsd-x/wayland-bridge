@@ -366,12 +366,21 @@ void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept
         }
     } else if (msg.type_ == InputEventType::KeyboardSurface) {
         auto it = surface_resources_.find(static_cast<uint32_t>(msg.value_a_));
-        // (Clicked on a part of a window, what's typed is the window's.)
+        // (Clicked on a part of a window, or on a menu that didn't ask for the keyboard, what's
+        // typed is the window's. Chromium closes a drop-down whose page loses the keyboard:
+        // the choice being clicked was never taken.)
         wl_resource* on = it == surface_resources_.end() ? nullptr : it->second;
         for (int deep = 0; on && deep < 32; ++deep) {
-            const auto* part = partOf(on);
-            if (!part) break;
-            on = part->parent_resource;
+            const auto* st = static_cast<const SurfaceState*>(wl_resource_get_user_data(on));
+            const auto* menu = st && st->xdg_popup ? static_cast<const PopupState*>(wl_resource_get_user_data(st->xdg_popup)) : nullptr;
+            if (const auto* part = partOf(on)) {
+                on = part->parent_resource;
+            } else if (menu && !menu->has_grab && menu->parent_state) {
+                // (Looked for: its parent may be gone.)
+                const auto up = std::ranges::find_if(surface_resources_, [&](const auto& s) { return s.second && wl_resource_get_user_data(s.second) == menu->parent_state; });
+                if (up == surface_resources_.end()) break;
+                on = up->second;
+            } else break;
         }
         focusKeyboard(on);
     } else if (msg.type_ == InputEventType::MouseMove) {
