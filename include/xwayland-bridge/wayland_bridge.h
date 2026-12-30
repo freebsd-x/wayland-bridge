@@ -601,6 +601,11 @@ private:
     static void keepPicture(SurfaceState* state) noexcept;
     wl_resource* pointer_surface_{nullptr};   // the surface the compositor says the pointer is over
     void setPointerSurface(wl_resource* surface) noexcept;
+    // What of the program is pointed at where the compositor says it's `on`, and a place on
+    // that from what's shown of it, on this.
+    uint32_t pointed_{0};                     // (its id)
+    static wl_resource* takesPointer(wl_resource* on) noexcept;
+    std::pair<float, float> onSurface(float x, float y, const wl_resource* over) const noexcept;
     void focusKeyboard(wl_resource* surface) noexcept;
     // Monotonic serial used for wl_keyboard events
     uint32_t keyboard_serial_{2000};
@@ -786,6 +791,8 @@ struct SurfaceState {
     int32_t buffer_scale{1};
     // It was told it's on the first output (programs take the display's scale from that)
     bool entered{false};
+    // The pointer goes through it, to what's under (an empty input region); the next commit's
+    bool through{false}, through_next{false};
     // wl_subcompositor: non-null when this surface has the subsurface role
     wl_resource* subsurface_resource{nullptr};
     // Ordered list of wl_subsurface child resources (z-order: first = bottommost)
@@ -845,6 +852,8 @@ struct SubsurfaceState {
     int32_t        pending_y{0};
     int32_t        cur_x{0};       // currently committed position
     int32_t        cur_y{0};
+    int32_t        told_x{0};      // and as the compositor was told it
+    int32_t        told_y{0};
     bool           sync{true};              // default: synchronized with parent
     bool           has_pending_commit{false}; // sync mode: commit cached, waiting for parent
 };

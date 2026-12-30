@@ -142,6 +142,37 @@ void WaylandBridge::setPointerSurface(wl_resource* surface) noexcept {
         });
 }
 
+// A part of a window, and the surface it's a part of.
+static const SubsurfaceState* partOf(wl_resource* surface) noexcept {
+    const auto* st = static_cast<const SurfaceState*>(wl_resource_get_user_data(surface));
+    const auto* ss = st && st->subsurface_resource ? static_cast<const SubsurfaceState*>(wl_resource_get_user_data(st->subsurface_resource)) : nullptr;
+    return ss && ss->parent_resource ? ss : nullptr;
+}
+wl_resource* WaylandBridge::takesPointer(wl_resource* on) noexcept {
+    for (int deep = 0; on && deep < 32; ++deep) {
+        const auto* part = partOf(on);
+        if (!part || !static_cast<const SurfaceState*>(wl_resource_get_user_data(on))->through) break;
+        on = part->parent_resource;
+    }
+    return on;
+}
+std::pair<float, float> WaylandBridge::onSurface(float x, float y, const wl_resource* over) const noexcept {
+    const auto it = surface_resources_.find(pointed_);
+    wl_resource* on = it == surface_resources_.end() ? nullptr : it->second;
+    if (over && takesPointer(on) != over) on = const_cast<wl_resource*>(over);
+    if (!on) return {x, y};
+    const auto* st = static_cast<const SurfaceState*>(wl_resource_get_user_data(on));
+    if (st) { x += static_cast<float>(st->geom_x); y += static_cast<float>(st->geom_y); }
+    for (int deep = 0; on != over && deep < 32; ++deep) {
+        const auto* part = partOf(on);
+        if (!part) break;
+        x += static_cast<float>(part->cur_x);
+        y += static_cast<float>(part->cur_y);
+        on = part->parent_resource;
+    }
+    return {x, y};
+}
+
 // (Null: no window here has it.)
 void WaylandBridge::focusKeyboard(wl_resource* surface) noexcept {
     if (surface == keyboard_focus_surface_) return;
@@ -323,13 +354,11 @@ void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept
 
     if (msg.type_ == InputEventType::PointerSurface) {
         auto it = surface_resources_.find(static_cast<uint32_t>(msg.value_a_));
-        wl_resource* on = it == surface_resources_.end() ? nullptr : it->second;
+        pointed_ = static_cast<uint32_t>(msg.value_a_);
+        wl_resource* on = takesPointer(it == surface_resources_.end() ? nullptr : it->second);
         if (drag_) {
-            if (!drag_->over && on) {          // (the desktop's drag: said where before it was said on what)
-                const auto* st = static_cast<const SurfaceState*>(wl_resource_get_user_data(on));
-                cursor_x_ += static_cast<float>(st->geom_x);
-                cursor_y_ += static_cast<float>(st->geom_y);
-            }
+            if (!drag_->over && on)            // (the desktop's drag: said where before it was said on what)
+                std::tie(cursor_x_, cursor_y_) = onSurface(cursor_x_, cursor_y_, on);
             drag_->over = on;
             dragMoved();
         } else {
@@ -337,19 +366,21 @@ void WaylandBridge::handleInputMessage(const shared::InputMessage& msg) noexcept
         }
     } else if (msg.type_ == InputEventType::KeyboardSurface) {
         auto it = surface_resources_.find(static_cast<uint32_t>(msg.value_a_));
-        focusKeyboard(it == surface_resources_.end() ? nullptr : it->second);
+        // (Clicked on a part of a window, what's typed is the window's.)
+        wl_resource* on = it == surface_resources_.end() ? nullptr : it->second;
+        for (int deep = 0; on && deep < 32; ++deep) {
+            const auto* part = partOf(on);
+            if (!part) break;
+            on = part->parent_resource;
+        }
+        focusKeyboard(on);
     } else if (msg.type_ == InputEventType::MouseMove) {
         // The compositor sends the position within what it shows of the surface, its
         // window geometry. A client's buffer can extend beyond that (Chromium draws its
         // shadow there), and Wayland positions count from the buffer's corner.
         float x = static_cast<float>(msg.value_a_);
         float y = static_cast<float>(msg.value_b_);
-        if (wl_resource* on = drag_ ? drag_->over : pointer_surface_) {
-            if (auto* st = static_cast<SurfaceState*>(wl_resource_get_user_data(on))) {
-                x += static_cast<float>(st->geom_x);
-                y += static_cast<float>(st->geom_y);
-            }
-        }
+        if (const wl_resource* on = drag_ ? drag_->over : pointer_surface_) std::tie(x, y) = onSurface(x, y, on);
         const float dx = x - cursor_x_;
         const float dy = y - cursor_y_;
 

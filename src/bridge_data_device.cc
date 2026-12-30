@@ -256,8 +256,7 @@ void WaylandBridge::desktopDrag(const shared::XBusMessage& msg) noexcept {
         switch (op) {
         case shared::DnDOpcode::DragEnter: {                  // back over one of the windows here
             const auto* st = drag_->over ? static_cast<const SurfaceState*>(wl_resource_get_user_data(drag_->over)) : nullptr;
-            cursor_x_ = e.x_ + static_cast<float>(st ? st->geom_x : 0);
-            cursor_y_ = e.y_ + static_cast<float>(st ? st->geom_y : 0);
+            std::tie(cursor_x_, cursor_y_) = drag_->over ? onSurface(e.x_, e.y_, drag_->over) : std::pair{e.x_, e.y_};
             if (st) dragMoved();
             break;
         }
@@ -289,9 +288,7 @@ void WaylandBridge::desktopDrag(const shared::XBusMessage& msg) noexcept {
         return;
     }
     if (op != shared::DnDOpcode::DragLeave) {
-        const auto* st = drag_->over ? static_cast<const SurfaceState*>(wl_resource_get_user_data(drag_->over)) : nullptr;
-        cursor_x_ = e.x_ + static_cast<float>(st ? st->geom_x : 0);
-        cursor_y_ = e.y_ + static_cast<float>(st ? st->geom_y : 0);
+        std::tie(cursor_x_, cursor_y_) = drag_->over ? onSurface(e.x_, e.y_, drag_->over) : std::pair{e.x_, e.y_};
         if (drag_->over) dragMoved();
     }
     if (op == shared::DnDOpcode::DragLeave) {

@@ -5,12 +5,15 @@
 
 namespace fbx::xwayland {
 
-// Regions only describe opaque and input areas, which are hints the compositor
-// doesn't use yet; a client still has to be able to make them (a NULL handler here
-// is fatal: libwayland aborts the connection of the first client to ask).
+// Regions describe opaque and input areas. Of them, only whether there's anything in one is
+// used: a part of a window (a video over its page) with an empty input region lets the
+// pointer through to what's under it.
+struct RegionState { bool any{false}; };
 static const struct wl_region_interface region_implementation = {
     .destroy  = [](wl_client*, wl_resource* resource) { wl_resource_destroy(resource); },
-    .add      = [](wl_client*, wl_resource*, int32_t, int32_t, int32_t, int32_t) {},
+    .add      = [](wl_client*, wl_resource* resource, int32_t, int32_t, int32_t w, int32_t h) {
+        if (w > 0 && h > 0) static_cast<RegionState*>(wl_resource_get_user_data(resource))->any = true;
+    },
     .subtract = [](wl_client*, wl_resource*, int32_t, int32_t, int32_t, int32_t) {},
 };
 
@@ -26,7 +29,8 @@ static const struct wl_compositor_interface compositor_implementation = {
         wl_resource* region = wl_resource_create(client, &wl_region_interface,
                                                  wl_resource_get_version(resource), id);
         if (!region) { wl_client_post_no_memory(client); return; }
-        wl_resource_set_implementation(region, &region_implementation, nullptr, nullptr);
+        wl_resource_set_implementation(region, &region_implementation, new RegionState,
+            [](wl_resource* r) { delete static_cast<RegionState*>(wl_resource_get_user_data(r)); });
     },
 };
 
@@ -48,7 +52,10 @@ static const struct wl_surface_interface surface_implementation = {
     .damage               = [](wl_client*, wl_resource*, int32_t, int32_t, int32_t, int32_t) {},
     .frame                = WaylandBridge::surfaceFrame,
     .set_opaque_region    = [](wl_client*, wl_resource*, wl_resource*) {},
-    .set_input_region     = [](wl_client*, wl_resource*, wl_resource*) {},
+    .set_input_region     = [](wl_client*, wl_resource* resource, wl_resource* region) {   // (none: all of it)
+        if (auto* st = static_cast<SurfaceState*>(wl_resource_get_user_data(resource)))
+            st->through_next = region && !static_cast<const RegionState*>(wl_resource_get_user_data(region))->any;
+    },
     .commit               = WaylandBridge::surfaceCommit,
     .set_buffer_transform = [](wl_client*, wl_resource*, int32_t) {},
     .set_buffer_scale     = WaylandBridge::surfaceSetBufferScale,
@@ -138,6 +145,12 @@ void WaylandBridge::createSurface(wl_client* client, wl_resource* resource,
                 }
                 // Its roles outlive it only in a client's mistake, but must not dangle.
                 if (st->decoration) wl_resource_set_user_data(st->decoration, nullptr);
+                if (st->subsurface_resource)
+                    if (auto* ss = static_cast<SubsurfaceState*>(wl_resource_get_user_data(st->subsurface_resource)))
+                        ss->surface_resource = nullptr;
+                for (wl_resource* part : st->subsurface_children)
+                    if (auto* ss = static_cast<SubsurfaceState*>(wl_resource_get_user_data(part)))
+                        ss->parent_resource = nullptr;
                 if (st->xdg_popup)
                     if (auto* pop = static_cast<PopupState*>(wl_resource_get_user_data(st->xdg_popup)))
                         pop->surface_state = nullptr;
@@ -516,10 +529,21 @@ void WaylandBridge::keepPicture(SurfaceState* state) noexcept {
     state->picture_h = static_cast<int32_t>(h);
 }
 
+// Where a part of a window is: from the corner of what's shown of its parent. (Said from the
+// corner of its buffer, which may have a shadow around the window.)
+static std::pair<float, float> placeOf(SubsurfaceState& ss) noexcept {
+    const auto* parent = ss.parent_resource ? static_cast<const SurfaceState*>(wl_resource_get_user_data(ss.parent_resource)) : nullptr;
+    const bool geom = parent && parent->geom_w > 0;
+    ss.told_x = ss.cur_x - (geom ? parent->geom_x : 0);
+    ss.told_y = ss.cur_y - (geom ? parent->geom_y : 0);
+    return {static_cast<float>(ss.told_x), static_cast<float>(ss.told_y)};
+}
+
 void WaylandBridge::surfaceCommit(wl_client* /*client*/, wl_resource* resource) noexcept {
     auto* state = static_cast<SurfaceState*>(wl_resource_get_user_data(resource));
     if (!state->bridge) return;
     WaylandBridge* br = state->bridge;
+    state->through = state->through_next;
 
     keepPicture(state);
     if (state->no_window) {                    // (not a window: nothing is shown of it as one, and it's told so)
@@ -545,7 +569,8 @@ void WaylandBridge::surfaceCommit(wl_client* /*client*/, wl_resource* resource) 
         if (ss && state->pending_buffer) {
             ss->cur_x = ss->pending_x;
             ss->cur_y = ss->pending_y;
-            applyCommit(state, static_cast<float>(ss->cur_x), static_cast<float>(ss->cur_y));
+            const auto [x, y] = placeOf(*ss);
+            applyCommit(state, x, y);
         }
         return;
     }
@@ -634,13 +659,24 @@ void WaylandBridge::surfaceCommit(wl_client* /*client*/, wl_resource* resource) 
     // Drain pending sync-child commits in z-order.
     for (wl_resource* sub_res : state->subsurface_children) {
         auto* ss = static_cast<SubsurfaceState*>(wl_resource_get_user_data(sub_res));
-        if (!ss || !ss->has_pending_commit) continue;
+        if (!ss || !ss->surface_resource) continue;
         auto* cs = static_cast<SurfaceState*>(wl_resource_get_user_data(ss->surface_resource));
-        if (!cs || !cs->pending_buffer) { ss->has_pending_commit = false; continue; }
-        ss->cur_x = ss->pending_x;
+        if (!cs) continue;
+        ss->cur_x = ss->pending_x;             // (its place counts from here, with a new picture or not)
         ss->cur_y = ss->pending_y;
-        applyCommit(cs, static_cast<float>(ss->cur_x), static_cast<float>(ss->cur_y));
-        ss->has_pending_commit = false;
+        const int32_t was_x = ss->told_x, was_y = ss->told_y;
+        const auto [x, y] = placeOf(*ss);
+        if (std::exchange(ss->has_pending_commit, false) && cs->pending_buffer) {
+            applyCommit(cs, x, y);
+        } else if ((was_x != ss->told_x || was_y != ss->told_y) && br->ipc_connected_) {
+            shared::RenderMessage msg{};       // (one that's there already is only moved)
+            msg.surface_id_ = cs->id;
+            msg.status_     = shared::RenderMessageStatus::SubsurfaceCreated;
+            msg.stride_     = state->id;
+            msg.damage_x_   = x;
+            msg.damage_y_   = y;
+            (void)br->xserver_client_->sendMessage({reinterpret_cast<const uint8_t*>(&msg), sizeof(msg)});
+        }
     }
 }
 
@@ -844,7 +880,8 @@ void WaylandBridge::subsurfaceSetDesync(wl_client* /*client*/,
         if (cs && cs->pending_buffer) {
             ss->cur_x = ss->pending_x;
             ss->cur_y = ss->pending_y;
-            applyCommit(cs, static_cast<float>(ss->cur_x), static_cast<float>(ss->cur_y));
+            const auto [x, y] = placeOf(*ss);
+            applyCommit(cs, x, y);
         }
         ss->has_pending_commit = false;
     }
